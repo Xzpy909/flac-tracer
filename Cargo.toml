@@ -1,0 +1,20 @@
+[package]
+name = "flac-tracer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "FLAC decoder and encoder with no dependencies and no unsafe code"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Xzpy909/flac-tracer"
+readme = "README.md"
+exclude = ["/assets", "/CLAUDE.md", "/reference"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+# The tests process a lot of audio. Overflow checks stay on.
+[profile.test]
+opt-level = 2

@@ -1,0 +1,49 @@
+//! Decodes a FLAC file and encodes it again, keeping its metadata.
+//!
+//! `cargo run --release --example reencode -- input.flac output.flac [fast|balanced|smallest]`
+
+use std::fs::File;
+use std::time::Instant;
+
+use flac_tracer::{AudioFormat, EncoderOptions, FlacReader, FlacWriter, Metadata};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    const USAGE: &str = "usage: reencode input.flac output.flac [fast|balanced|smallest]";
+    let mut args = std::env::args_os().skip(1);
+    let input = args.next().ok_or(USAGE)?;
+    let output = args.next().ok_or(USAGE)?;
+    let options = match args.next().as_ref().map(|a| a.to_str()) {
+        None | Some(Some("balanced")) => EncoderOptions::BALANCED,
+        Some(Some("fast")) => EncoderOptions::FAST,
+        Some(Some("smallest")) => EncoderOptions::SMALLEST,
+        _ => return Err(USAGE.into()),
+    };
+
+    let start = Instant::now();
+    let mut reader = FlacReader::new(File::open(input)?)?;
+    let info = reader.stream_info();
+    let format = AudioFormat {
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+        bits_per_sample: info.bits_per_sample,
+    };
+    // Frames get new positions, which makes an old seek table wrong.
+    let mut metadata = reader.metadata().to_vec();
+    metadata.retain(|m| !matches!(m, Metadata::SeekTable(_)));
+
+    let mut writer = FlacWriter::new(File::create_new(output)?, format, options, &metadata)?;
+    let mut samples = 0;
+    while let Some(frame) = reader.next_frame()? {
+        if (frame.sample_rate(), frame.bits_per_sample())
+            != (format.sample_rate, format.bits_per_sample)
+        {
+            return Err("the audio format changes within the file".into());
+        }
+        samples += frame.len();
+        writer.write_channels(frame.channels())?;
+    }
+    writer.finish()?;
+    let seconds = samples as f64 / f64::from(format.sample_rate);
+    println!("{seconds:.2} s of audio, {:.0}x", seconds / start.elapsed().as_secs_f64());
+    Ok(())
+}
