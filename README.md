@@ -7,4 +7,64 @@
 
 # flac-tracer
 
-A FLAC audio library in Rust. It is at the very start: there is no code here yet.
+A FLAC decoder and encoder in Rust, written from the public specification
+([RFC 9639](https://www.rfc-editor.org/rfc/rfc9639.html)). It has no
+dependencies and no unsafe code.
+
+## Decoding
+
+```rust
+let mut reader = flac_tracer::FlacReader::new(std::fs::File::open("whiplash.flac")?)?;
+println!("{:?}", reader.stream_info());
+reader.seek(44100)?;
+let mut samples = Vec::new();
+while let Some(frame) = reader.next_frame()? {
+    frame.append_interleaved(&mut samples);
+}
+```
+
+- All bit depths from 4 to 32, one to eight channels, every sample rate.
+- Seeking to an exact sample, with or without a seek table.
+- Tags, pictures, cue sheets and all other metadata.
+- The MD5 checksum in the file is compared with the decoded audio.
+- After damage, decoding continues with the next intact frame.
+
+## Encoding
+
+```rust
+use flac_tracer::{AudioFormat, EncoderOptions, FlacWriter};
+
+let format = AudioFormat { sample_rate: 44100, channels: 2, bits_per_sample: 16 };
+let file = std::fs::File::create("moonforge.flac")?;
+let mut writer = FlacWriter::new(file, format, EncoderOptions::default(), &[])?;
+writer.write_interleaved(&samples)?;
+writer.finish()?;
+```
+
+There are three presets: `FAST`, `BALANCED` (the default) and `SMALLEST`. The
+audio is the same with each of them.
+
+## Not supported
+
+- FLAC inside Ogg, Matroska or MP4 containers.
+- The encoder does not write seek tables by itself, always uses blocks of one
+  size, and stores 32-bit stereo without combining the channels.
+
+## Testing
+
+`cargo test` needs nothing else. More tests use the
+[official test files](https://github.com/ietf-wg-cellar/flac-test-files) and
+the [examples of the specification](https://github.com/ietf-wg-cellar/flac-specification).
+Clone both into a folder named `reference`, which Git ignores, and run
+`cargo test --release --test reference -- --ignored`.
+
+Two small programs help with trying things out:
+
+```
+cargo run --release --example decode -- input.flac [output.raw]
+cargo run --release --example reencode -- input.flac output.flac [fast|balanced|smallest]
+```
+
+## License
+
+Either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you prefer.

@@ -1,0 +1,442 @@
+//! Encoding of a whole FLAC stream.
+
+use std::io::{Cursor, Seek, SeekFrom, Write};
+
+use crate::bits::BitWriter;
+use crate::crc::{crc16, crc8};
+use crate::error::{Error, Result};
+use crate::frame::{ChannelMode, BIT_DEPTHS, SAMPLE_RATES};
+use crate::lpc::{tukey_window, MAX_ORDER};
+use crate::md5::Md5;
+use crate::metadata::{write_blocks, Metadata, StreamInfo};
+use crate::subframe::{Effort, Subframe};
+
+/// Kind of audio to encode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioFormat {
+    /// Samples per second, 1 to 1048575.
+    pub sample_rate: u32,
+    /// Number of channels, 1 to 8.
+    pub channels: u32,
+    /// Bit depth, 4 to 32.
+    pub bits_per_sample: u32,
+}
+
+/// How hard to try to make the output small. The audio is the same in any case.
+///
+/// The three presets stay within the part of the format that every player
+/// should support, the "streamable subset", as long as the sample rate and the
+/// bit depth are common ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncoderOptions {
+    /// Samples per channel in each frame, 16 to 65535. The subset allows up to
+    /// 4608 for sample rates up to 48 kHz, and 16384 above.
+    pub block_size: u32,
+    /// Largest number of coefficients in a linear predictor, 0 to 32. With 0
+    /// only fixed predictors are used. The subset allows up to 12 for sample
+    /// rates up to 48 kHz.
+    pub max_lpc_order: u32,
+    /// Limits the parts a block is split into to two to the power of this, 0 to
+    /// 15. The subset allows up to 8.
+    pub max_partition_order: u32,
+    /// Try several predictors for each block instead of one.
+    pub exhaustive: bool,
+}
+
+impl EncoderOptions {
+    /// Quick, for somewhat larger files.
+    pub const FAST: Self = EncoderOptions {
+        block_size: 4096,
+        max_lpc_order: 0,
+        max_partition_order: 4,
+        exhaustive: false,
+    };
+    /// A good balance. This is the default.
+    pub const BALANCED: Self = EncoderOptions {
+        block_size: 4096,
+        max_lpc_order: 8,
+        max_partition_order: 6,
+        exhaustive: false,
+    };
+    /// Slow, for the smallest files.
+    pub const SMALLEST: Self = EncoderOptions {
+        block_size: 4096,
+        max_lpc_order: 12,
+        max_partition_order: 8,
+        exhaustive: true,
+    };
+}
+
+impl Default for EncoderOptions {
+    fn default() -> Self {
+        Self::BALANCED
+    }
+}
+
+/// Encodes audio to a FLAC stream.
+///
+/// ```
+/// # fn main() -> flac_tracer::Result<()> {
+/// use flac_tracer::{AudioFormat, EncoderOptions, FlacWriter};
+///
+/// let format = AudioFormat { sample_rate: 48000, channels: 1, bits_per_sample: 24 };
+/// let file = std::io::Cursor::new(Vec::new()); // or a `File`
+/// let mut writer = FlacWriter::new(file, format, EncoderOptions::default(), &[])?;
+/// writer.write_interleaved(&[100, 200, 300])?;
+/// writer.write_interleaved(&[400, 500])?;
+/// writer.finish()?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Each frame is written in one piece, so the output needs no `BufWriter`.
+/// After an error the output is incomplete and the writer should be dropped.
+pub struct FlacWriter<W> {
+    output: W,
+    /// Number of bytes written so far.
+    written: u64,
+    info: StreamInfo,
+    /// Samples waiting for their block to be complete, for each channel.
+    block: Vec<Vec<i32>>,
+    frame_number: u64,
+    samples: u64,
+    effort: Effort,
+    exhaustive: bool,
+    md5: Md5,
+}
+
+impl<W: Write> FlacWriter<W> {
+    /// Checks the settings and writes the metadata, which can be empty.
+    pub fn new(
+        mut output: W,
+        format: AudioFormat,
+        options: EncoderOptions,
+        metadata: &[Metadata],
+    ) -> Result<Self> {
+        let AudioFormat { sample_rate, channels, bits_per_sample } = format;
+        if !(1..1 << 20).contains(&sample_rate) {
+            return Err(Error::Unsupported("sample rate"));
+        }
+        if !(1..=8).contains(&channels) {
+            return Err(Error::Unsupported("number of channels"));
+        }
+        if !(4..=32).contains(&bits_per_sample) {
+            return Err(Error::Unsupported("bit depth"));
+        }
+        if !(16..=65535).contains(&options.block_size) {
+            return Err(Error::Unsupported("block size"));
+        }
+        if options.max_lpc_order > MAX_ORDER as u32 {
+            return Err(Error::Unsupported("order of the linear predictor"));
+        }
+        if options.max_partition_order > 15 {
+            return Err(Error::Unsupported("partition order"));
+        }
+        let info = StreamInfo {
+            min_block_size: options.block_size as u16,
+            max_block_size: options.block_size as u16,
+            sample_rate,
+            channels,
+            bits_per_sample,
+            ..Default::default()
+        };
+        let mut header = Vec::new();
+        write_blocks(&mut header, &info, metadata)?;
+        output.write_all(&header)?;
+        let effort = Effort {
+            max_lpc_order: options.max_lpc_order as usize,
+            max_partition_order: options.max_partition_order,
+            windows: windows(options.block_size as usize, options.exhaustive),
+        };
+        Ok(FlacWriter {
+            output,
+            written: header.len() as u64,
+            info,
+            block: vec![Vec::with_capacity(options.block_size as usize); channels as usize],
+            frame_number: 0,
+            samples: 0,
+            effort,
+            exhaustive: options.exhaustive,
+            md5: Md5::new(),
+        })
+    }
+
+    /// Encodes samples that alternate between the channels. The length has to
+    /// be a multiple of the number of channels.
+    pub fn write_interleaved(&mut self, samples: &[i32]) -> Result<()> {
+        let channels = self.block.len();
+        if samples.len() % channels != 0 {
+            return Err(Error::Unsupported("samples for only some of the channels"));
+        }
+        self.check_range(samples)?;
+        let mut rest = samples;
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(rest.len().min(self.room() * channels));
+            for (c, block) in self.block.iter_mut().enumerate() {
+                block.extend(now.iter().skip(c).step_by(channels));
+            }
+            self.write_full_block()?;
+            rest = later;
+        }
+        Ok(())
+    }
+
+    /// Encodes samples that are given for each channel on its own, for example
+    /// those from [`Frame::channels`](crate::Frame::channels).
+    pub fn write_channels(&mut self, channels: &[impl AsRef<[i32]>]) -> Result<()> {
+        let len = channels.first().map_or(0, |c| c.as_ref().len());
+        if channels.len() != self.block.len() || channels.iter().any(|c| c.as_ref().len() != len) {
+            return Err(Error::Unsupported("samples for only some of the channels"));
+        }
+        for channel in channels {
+            self.check_range(channel.as_ref())?;
+        }
+        let mut start = 0;
+        while start < len {
+            let end = len.min(start + self.room());
+            for (block, channel) in self.block.iter_mut().zip(channels) {
+                block.extend(&channel.as_ref()[start..end]);
+            }
+            self.write_full_block()?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// Writes what is left, for an output that cannot seek. The length of the
+    /// audio and its checksum are then missing from the stream. Use
+    /// [`finish`](Self::finish) wherever possible.
+    pub fn finish_without_seeking(mut self) -> Result<W> {
+        self.write_last_block()?;
+        Ok(self.output)
+    }
+
+    fn check_range(&self, samples: &[i32]) -> Result<()> {
+        let unused = 32 - self.info.bits_per_sample;
+        if samples.iter().any(|s| s << unused >> unused != *s) {
+            return Err(Error::Unsupported("sample exceeds the bit depth"));
+        }
+        Ok(())
+    }
+
+    /// Number of samples per channel that still fit in the current block.
+    fn room(&self) -> usize {
+        usize::from(self.info.max_block_size) - self.block[0].len()
+    }
+
+    fn write_full_block(&mut self) -> Result<()> {
+        if self.room() == 0 {
+            self.write_block()?;
+        }
+        Ok(())
+    }
+
+    fn write_last_block(&mut self) -> Result<()> {
+        let len = self.block[0].len();
+        if len > 0 {
+            self.effort.windows = windows(len, self.exhaustive);
+            self.write_block()?;
+        }
+        self.output.flush()?;
+        Ok(())
+    }
+
+    fn write_block(&mut self) -> Result<()> {
+        if self.frame_number >= 1 << 31 {
+            return Err(Error::Unsupported("more than 2^31 frames"));
+        }
+        self.md5.update_samples(&self.block, self.info.bits_per_sample);
+        let frame = encode_frame(&self.block, self.frame_number, &self.info, &self.effort);
+        self.output.write_all(&frame)?;
+
+        let size = frame.len() as u32;
+        let info = &mut self.info;
+        info.max_frame_size = info.max_frame_size.max(size);
+        info.min_frame_size =
+            if self.frame_number == 0 { size } else { info.min_frame_size.min(size) };
+        self.written += u64::from(size);
+        self.samples += self.block[0].len() as u64;
+        self.frame_number += 1;
+        self.block.iter_mut().for_each(Vec::clear);
+        Ok(())
+    }
+}
+
+impl<W: Write + Seek> FlacWriter<W> {
+    /// Writes what is left and adds the length and the checksum of the audio at
+    /// the start of the stream. Returns the output, positioned at its end.
+    pub fn finish(mut self) -> Result<W> {
+        self.write_last_block()?;
+        self.info.total_samples = Some(self.samples);
+        self.info.md5 = Some(self.md5.finish());
+        let end = self.output.stream_position()?;
+        // The body of STREAMINFO follows the marker and the block's header.
+        let start = end.checked_sub(self.written).ok_or(Error::Unsupported("moved output"))? + 8;
+        self.output.seek(SeekFrom::Start(start))?;
+        self.output.write_all(&self.info.body())?;
+        self.output.seek(SeekFrom::Start(end))?;
+        self.output.flush()?;
+        Ok(self.output)
+    }
+}
+
+/// Encodes interleaved samples to a complete FLAC file in memory.
+pub fn encode(format: AudioFormat, options: EncoderOptions, samples: &[i32]) -> Result<Vec<u8>> {
+    let mut writer = FlacWriter::new(Cursor::new(Vec::new()), format, options, &[])?;
+    writer.write_interleaved(samples)?;
+    Ok(writer.finish()?.into_inner())
+}
+
+fn windows(len: usize, exhaustive: bool) -> Vec<Vec<f64>> {
+    let mut windows = vec![tukey_window(len, 0.5)];
+    if exhaustive {
+        windows.push(tukey_window(len, 0.1));
+        windows.push(tukey_window(len, 1.0));
+        // Only one half of the block each, in case the sound changes.
+        for start in [0, len / 2] {
+            let mut window = vec![0.0; len];
+            let half = tukey_window(len / 2, 0.5);
+            window[start..start + half.len()].copy_from_slice(&half);
+            windows.push(window);
+        }
+    }
+    windows
+}
+
+fn encode_frame(block: &[Vec<i32>], number: u64, info: &StreamInfo, effort: &Effort) -> Vec<u8> {
+    let bits = info.bits_per_sample;
+    let mut mode = ChannelMode::Independent;
+    let mut subframes: Vec<_> = block.iter().map(|c| Subframe::new(c, bits, effort)).collect();
+    // The difference of two 32-bit channels would need 33 bits. Such audio is
+    // rare, so it goes without.
+    if let ([left, right], true) = (block, bits < 32) {
+        let pairs = || left.iter().zip(right);
+        let mid: Vec<i32> = pairs().map(|(l, r)| (l + r) >> 1).collect();
+        let side: Vec<i32> = pairs().map(|(l, r)| l - r).collect();
+        let mid = Subframe::new(&mid, bits, effort);
+        let side = Subframe::new(&side, bits + 1, effort);
+        let (l, r) = (subframes[0].cost, subframes[1].cost);
+        let choices = [
+            (l + r, ChannelMode::Independent),
+            (l + side.cost, ChannelMode::LeftSide),
+            (side.cost + r, ChannelMode::SideRight),
+            (mid.cost + side.cost, ChannelMode::MidSide),
+        ];
+        mode = choices.into_iter().min_by_key(|c| c.0).map_or(mode, |c| c.1);
+        match mode {
+            ChannelMode::Independent => {}
+            ChannelMode::LeftSide => subframes[1] = side,
+            ChannelMode::SideRight => subframes[0] = side,
+            ChannelMode::MidSide => subframes = vec![mid, side],
+        }
+    }
+
+    let mut out = BitWriter::default();
+    write_header(&mut out, block[0].len() as u32, mode, number, info);
+    for subframe in &subframes {
+        subframe.write(&mut out);
+    }
+    out.align();
+    let crc = crc16(out.bytes());
+    out.write(16, crc.into());
+    out.into_bytes()
+}
+
+fn write_header(
+    out: &mut BitWriter,
+    block_size: u32,
+    mode: ChannelMode,
+    number: u64,
+    info: &StreamInfo,
+) {
+    // Sync code, and a zero bit for blocks of the same size.
+    out.write(16, 0xFFF8);
+    let size_code = match block_size {
+        192 => 1,
+        576 | 1152 | 2304 | 4608 => (block_size / 144).trailing_zeros(),
+        256..=32768 if block_size.is_power_of_two() => block_size.trailing_zeros(),
+        ..=255 => 6,
+        _ => 7,
+    };
+    out.write(4, size_code.into());
+    let rate = info.sample_rate;
+    let rate_code = match SAMPLE_RATES.iter().position(|&r| r == rate) {
+        Some(i) => i as u64 + 1,
+        None if rate % 1000 == 0 && rate / 1000 < 1 << 8 => 12,
+        None if rate < 1 << 16 => 13,
+        None if rate % 10 == 0 && rate / 10 < 1 << 16 => 14,
+        // Only found in STREAMINFO.
+        None => 0,
+    };
+    out.write(4, rate_code);
+    let channel_code = match mode {
+        ChannelMode::Independent => info.channels - 1,
+        ChannelMode::LeftSide => 8,
+        ChannelMode::SideRight => 9,
+        ChannelMode::MidSide => 10,
+    };
+    out.write(4, channel_code.into());
+    let depth_code = BIT_DEPTHS.iter().position(|&b| b == info.bits_per_sample).unwrap_or(0);
+    out.write(3, depth_code as u64);
+    out.write(1, 0);
+    write_coded_number(out, number);
+    match size_code {
+        6 => out.write(8, u64::from(block_size - 1)),
+        7 => out.write(16, u64::from(block_size - 1)),
+        _ => {}
+    }
+    match rate_code {
+        12 => out.write(8, u64::from(rate / 1000)),
+        13 => out.write(16, rate.into()),
+        14 => out.write(16, u64::from(rate / 10)),
+        _ => {}
+    }
+    let crc = crc8(out.bytes());
+    out.write(8, crc.into());
+}
+
+/// Writes a number of up to 36 bits in the way UTF-8 stores characters.
+fn write_coded_number(out: &mut BitWriter, number: u64) {
+    if number < 0x80 {
+        return out.write(8, number);
+    }
+    // With n further bytes there is room for 6n bits there and 6 - n here.
+    let extra = (1..=6).find(|n| number < 1 << (5 * n + 6)).unwrap_or(6);
+    let marker = 0xFF << (7 - extra) & 0xFF;
+    out.write(8, marker | number >> (6 * extra));
+    for i in (0..extra).rev() {
+        out.write(8, 0x80 | (number >> (6 * i) & 0x3F));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::FrameHeader;
+
+    #[test]
+    fn headers_read_back() {
+        let sizes = [1, 16, 192, 255, 256, 257, 576, 1024, 4096, 4608, 32768, 65535];
+        let rates = [1, 8000, 11025, 44100, 48000, 255_000, 384_000, 655_350, 768_000, 1_048_575];
+        let numbers = [0, 127, 128, 2047, 2048, 65535, 65536, (1 << 21) - 1, 1 << 21, 1 << 26];
+        let modes = [ChannelMode::Independent, ChannelMode::MidSide, ChannelMode::SideRight];
+        for i in 0..1000 {
+            let info = StreamInfo {
+                sample_rate: rates[i / 3 % rates.len()],
+                channels: 2,
+                bits_per_sample: [8, 15, 16, 24, 32][i % 5],
+                ..Default::default()
+            };
+            let (size, number) = (sizes[i % 12], numbers[i / 7 % 10] | (i as u64 % 2));
+            let mode = modes[i % 3];
+            let mut out = BitWriter::default();
+            write_header(&mut out, size, mode, number, &info);
+            let header = FrameHeader::parse(out.bytes(), Some(&info)).unwrap();
+            assert_eq!(header.block_size, size);
+            assert_eq!(header.sample_rate, info.sample_rate);
+            assert_eq!(header.bits_per_sample, info.bits_per_sample);
+            assert_eq!((header.mode, header.channels), (mode, 2));
+            assert_eq!(header.coded_number, number);
+        }
+    }
+}
