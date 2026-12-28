@@ -5,7 +5,7 @@ use crate::frame::{decode_frame, Frame, FrameHeader};
 use crate::metadata::{parse_header, Metadata, StreamInfo};
 
 /// Decodes single frames, for programs that read a container by themselves.
-/// For FLAC and Ogg files, use [`FlacReader`](crate::FlacReader).
+/// For FLAC, Ogg, Matroska and MP4 files, use [`FlacReader`](crate::FlacReader).
 ///
 /// ```
 /// # fn main() -> flac_tracer::Result<()> {

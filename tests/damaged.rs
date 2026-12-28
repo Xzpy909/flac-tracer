@@ -11,7 +11,8 @@ const BLOCK: usize = 1024;
 
 fn sample_file() -> (Vec<i32>, Vec<u8>) {
     let samples = music(2, 16, 20 * BLOCK);
-    let options = EncoderOptions { block_size: BLOCK as u32, ..EncoderOptions::default() };
+    let mut options = EncoderOptions::default();
+    options.block_size = BLOCK as u32;
     let file = encode(FORMAT, options, &samples).unwrap();
     (samples, file)
 }

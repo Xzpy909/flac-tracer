@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/flac-tracer-logo-dark.svg">
-    <img src="assets/flac-tracer-logo-light.svg" alt="flac-tracer" width="480">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Xzpy909/flac-tracer/main/assets/flac-tracer-logo-dark.svg">
+    <img src="https://raw.githubusercontent.com/Xzpy909/flac-tracer/main/assets/flac-tracer-logo-light.svg" alt="flac-tracer" width="480">
   </picture>
 </p>
 
@@ -9,7 +9,14 @@
 
 A FLAC decoder and encoder in Rust, written from the public specification
 ([RFC 9639](https://www.rfc-editor.org/rfc/rfc9639.html)). It has no
-dependencies and no unsafe code.
+dependencies and no unsafe code. It needs Rust 1.85 or newer:
+
+```toml
+[dependencies]
+flac-tracer = "1"
+```
+
+[CHANGELOG.md](CHANGELOG.md) lists what changes between versions.
 
 ## Decoding
 
@@ -64,6 +71,8 @@ for the same output.
 - In Matroska and MP4, pictures that are not part of the FLAC track, and
   encrypted tracks. In Matroska also tracks that are compressed once more with
   zlib. Tags of the whole file are read if the FLAC track has none itself.
+- FLAC files joined end to end without a container. Only the first is decoded,
+  and nothing reports the rest.
 - Edit lists in MP4, which can hide some of the audio. All of it is decoded.
 - The encoder does not write seek tables by itself, and stores 32-bit stereo
   without combining the channels.

@@ -67,7 +67,9 @@ fn extreme_samples() {
 fn every_short_length() {
     for len in 0..=70 {
         for options in PRESETS {
-            check(format(2, 16), EncoderOptions { block_size: 32, ..options }, &music(2, 16, len));
+            let mut options = options;
+            options.block_size = 32;
+            check(format(2, 16), options, &music(2, 16, len));
         }
     }
 }
@@ -79,13 +81,11 @@ fn unusual_settings() {
         [(16, 32, 15), (17, 32, 0), (192, 5, 3), (4608, 1, 8), (32768, 32, 15), (65535, 32, 15)]
     {
         for variable_blocks in [false, true] {
-            let options = EncoderOptions {
-                block_size,
-                max_lpc_order,
-                max_partition_order,
-                exhaustive: false,
-                variable_blocks,
-            };
+            let mut options = EncoderOptions::BALANCED;
+            options.block_size = block_size;
+            options.max_lpc_order = max_lpc_order;
+            options.max_partition_order = max_partition_order;
+            options.variable_blocks = variable_blocks;
             check(format(2, 16), options, &samples);
         }
     }
@@ -163,7 +163,8 @@ fn bad_input_is_refused() {
         assert!(matches!(new(bad, good), Some(Error::Unsupported(_))), "{bad:?}");
     }
     for block_size in [0, 15, 65536] {
-        let options = EncoderOptions { block_size, ..good };
+        let mut options = good;
+        options.block_size = block_size;
         assert!(matches!(new(format(2, 16), options), Some(Error::Unsupported(_))));
     }
     assert!(encode(format(2, 16), good, &[1, 2, 3]).is_err());
@@ -187,9 +188,9 @@ fn threads_do_not_change_the_output() {
     for len in [0, 100, 192, 192 * 16, 192 * 40, 192 * 53 + 7, 192 * 16 * 8 + 1, 192 * 16 * 9 + 25]
     {
         let samples = music(2, 16, len);
-        let variable_blocks = len % 3 == 1;
-        let options =
-            EncoderOptions { block_size: 192, variable_blocks, ..EncoderOptions::SMALLEST };
+        let mut options = EncoderOptions::SMALLEST;
+        options.block_size = 192;
+        options.variable_blocks = len % 3 == 1;
         let expected = encode(format, options, &samples).unwrap();
         for threads in [0, 1, 2, 3, 8] {
             let output = Cursor::new(Vec::new());
@@ -224,7 +225,8 @@ fn settings_for_high_sample_rates() {
         let limit = longer.for_sample_rate(96000).for_sample_rate(96000);
         assert_eq!(limit.block_size, 16384);
         assert!(limit.max_lpc_order <= 32);
-        let beyond = EncoderOptions { block_size: 65535, ..options };
+        let mut beyond = options;
+        beyond.block_size = 65535;
         assert_eq!(beyond.for_sample_rate(96000).block_size, 65535);
 
         let format = AudioFormat { sample_rate: 96000, channels: 2, bits_per_sample: 24 };
@@ -244,14 +246,10 @@ fn variable_blocks() {
         let click = loudness * (random.below(20_000) as f64 - 10_000.0);
         *s = *s / 100 + click as i32;
     }
-    let sizes = [
-        check(
-            format,
-            EncoderOptions { variable_blocks: false, ..EncoderOptions::EXTREME },
-            &samples,
-        ),
-        check(format, EncoderOptions::EXTREME, &samples),
-    ];
+    let mut same_size = EncoderOptions::EXTREME;
+    same_size.variable_blocks = false;
+    let sizes =
+        [check(format, same_size, &samples), check(format, EncoderOptions::EXTREME, &samples)];
     assert!(sizes[1] * 100 < sizes[0] * 99, "{sizes:?}");
 
     let file = encode(format, EncoderOptions::EXTREME, &samples).unwrap();

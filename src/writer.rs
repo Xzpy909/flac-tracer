@@ -30,7 +30,19 @@ pub struct AudioFormat {
 /// The presets stay within the part of the format that every player
 /// should support, the "streamable subset", as long as the sample rate and the
 /// bit depth are common ones.
+///
+/// More settings may be added, so start from a preset and change what you need:
+///
+/// ```
+/// # use flac_tracer::EncoderOptions;
+/// let mut options = EncoderOptions::SMALLEST;
+/// options.block_size = 2048;
+/// ```
+///
+/// The same settings can give different files in another version of this crate,
+/// though always with the same audio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EncoderOptions {
     /// Samples per channel in each frame, 16 to 65535. The subset allows up to
     /// 4608 for sample rates up to 48 kHz, and 16384 above.
