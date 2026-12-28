@@ -10,6 +10,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use crate::container::RawInput;
 use crate::error::{Error, Result};
 use crate::metadata::{parse_header, Blocks};
+use crate::tags::Tags;
 
 /// Longest header of a box: a size, a name, and a longer size.
 const MAX_HEADER_LEN: usize = 16;
@@ -212,7 +213,8 @@ impl Mp4 {
         }
         let movie = self.raw.available()[header.len..size as usize].to_vec();
         self.raw.skip(size);
-        let blocks = self.choose_track(&movie)?;
+        let mut blocks = self.choose_track(&movie)?;
+        read_tags(&movie).add_to(&mut blocks);
         self.audio_start = self.table.first().map_or(self.raw.position(), |p| p.start);
         Ok(blocks)
     }
@@ -432,6 +434,83 @@ impl Mp4 {
     }
 }
 
+/// How the value of a tag is stored.
+enum Value {
+    Text,
+    Number,
+    /// A number and a total, and the name for the total.
+    Pair(&'static str),
+}
+
+/// Reads the tags of the whole file.
+fn read_tags(movie: &[u8]) -> Tags {
+    let mut tags = Tags::default();
+    let meta = find(movie, &[b"udta", b"meta"]).or_else(|| find(movie, &[b"meta"]));
+    // QuickTime does without the four bytes for a version and flags.
+    let meta = meta.map(|m| if m.get(4..8) == Some(b"hdlr") { m } else { &m[m.len().min(4)..] });
+    let Some(meta) = meta else { return tags };
+    let names = find(meta, &[b"keys"]).and_then(|k| k.get(8..)).unwrap_or_default();
+    let names: Vec<_> = children(names).map(|(_, name)| String::from_utf8_lossy(name)).collect();
+
+    for (id, item) in children(find(meta, &[b"ilst"]).unwrap_or_default()) {
+        let own_name;
+        let (name, kind) = match &id {
+            b"\xA9nam" => ("TITLE", Value::Text),
+            b"\xA9ART" => ("ARTIST", Value::Text),
+            b"\xA9alb" => ("ALBUM", Value::Text),
+            b"aART" => ("ALBUMARTIST", Value::Text),
+            b"\xA9day" => ("DATE", Value::Text),
+            b"\xA9gen" => ("GENRE", Value::Text),
+            b"\xA9wrt" => ("COMPOSER", Value::Text),
+            b"\xA9cmt" => ("COMMENT", Value::Text),
+            b"\xA9grp" => ("GROUPING", Value::Text),
+            b"\xA9lyr" => ("LYRICS", Value::Text),
+            b"\xA9too" => ("ENCODER", Value::Text),
+            b"\xA9trk" => ("TRACKNUMBER", Value::Text),
+            b"cprt" => ("COPYRIGHT", Value::Text),
+            b"desc" => ("DESCRIPTION", Value::Text),
+            b"tmpo" => ("BPM", Value::Number),
+            b"cpil" => ("COMPILATION", Value::Number),
+            b"trkn" => ("TRACKNUMBER", Value::Pair("TRACKTOTAL")),
+            b"disk" => ("DISCNUMBER", Value::Pair("DISCTOTAL")),
+            b"----" => match find(item, &[b"name"]).and_then(|n| n.get(4..)) {
+                Some(name) => {
+                    own_name = String::from_utf8_lossy(name);
+                    (&own_name[..], Value::Text)
+                }
+                None => continue,
+            },
+            // The number of a name in the other list, starting at 1.
+            _ => {
+                match (u32::from_be_bytes(id) as usize).checked_sub(1).and_then(|i| names.get(i)) {
+                    Some(name) => (name.trim_start_matches("com.apple.quicktime."), Value::Text),
+                    None => continue,
+                }
+            }
+        };
+        for (_, data) in children(item).filter(|c| &c.0 == b"data") {
+            // In front of the value are its type and a language.
+            let (Some(1 | 0 | 21), Some(value)) = (Fields(data).u32(), data.get(8..)) else {
+                continue;
+            };
+            let number = |bytes: &[u8]| bytes.iter().fold(0, |n: u64, &b| n << 8 | u64::from(b));
+            match kind {
+                Value::Text => tags.push(name, &String::from_utf8_lossy(value)),
+                Value::Number => tags.push(name, &number(value).to_string()),
+                Value::Pair(total) => {
+                    for (name, bytes) in [(name, value.get(2..4)), (total, value.get(4..6))] {
+                        let number = bytes.map_or(0, number);
+                        if number != 0 {
+                            tags.push(name, &number.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tags
+}
+
 fn track_number(track: &[u8]) -> Option<u32> {
     let header = find(track, &[b"tkhd"])?;
     // Version 1 has longer times in front of it.
@@ -495,7 +574,7 @@ fn read_table(tables: &[u8]) -> Option<Vec<Place>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container::testing::{check, noise, packets, title, MONO, STEREO};
+    use crate::container::testing::{check, noise, packets, tags, title, MONO, STEREO};
     use crate::reader::FlacReader;
     use crate::writer::AudioFormat;
     use std::io::Cursor;
@@ -743,6 +822,88 @@ mod tests {
         // More than the chunks hold, and more than makes sense.
         assert!(table(7, 5).is_none());
         assert!(table(7, u32::MAX).is_none());
+    }
+
+    fn item(name: &[u8; 4], values: &[(u32, &[u8])]) -> Vec<u8> {
+        let value = |v: &(u32, &[u8])| boxed(b"data", &[&numbers(&[v.0, 0]), v.1].concat());
+        boxed(name, &values.iter().flat_map(value).collect::<Vec<_>>())
+    }
+
+    /// Reads the tags in a file whose track has none, or a title.
+    fn read(meta: &[u8], own_title: bool) -> Vec<String> {
+        let packets = packets(MONO, &noise(1000, 14), "Calypso");
+        let mut header = packets[0][13..].to_vec();
+        if own_title {
+            header = [&header, &packets[1][..], &packets[2]].concat();
+        } else {
+            // The last block.
+            header[0] |= 0x80;
+        }
+        let track = track(1, b"fLaC", &header, &packets[3..], &[8], false);
+        let movie = boxed(b"moov", &[track, boxed(b"udta", &boxed(b"meta", meta))].concat());
+        let file = [boxed(b"ftyp", b"isom"), movie].concat();
+        let reader = FlacReader::new(&file[..]).unwrap();
+        tags(&reader).into_iter().map(String::from).collect()
+    }
+
+    #[test]
+    fn tags_outside_of_the_track() {
+        let own = [
+            boxed(b"mean", b"\0\0\0\0com.example"),
+            boxed(b"name", b"\0\0\0\0mood"),
+            boxed(b"data", b"\0\0\0\x01\0\0\0\0Loud"),
+        ];
+        let list = [
+            item(b"\xA9nam", &[(1, b"Whiplash")]),
+            item(b"\xA9ART", &[(1, b"Moonforge"), (1, "Märchen".as_bytes())]),
+            item(b"trkn", &[(0, &[0, 0, 0, 3, 0, 12, 0, 0])]),
+            item(b"disk", &[(0, &[0, 0, 0, 2, 0, 0])]),
+            item(b"tmpo", &[(21, &[0, 140])]),
+            item(b"covr", &[(13, &[0xFF; 100])]),
+            // Types that are not text, and values that are cut off.
+            item(b"\xA9alb", &[(13, b"picture")]),
+            boxed(b"\xA9gen", &boxed(b"data", &[0, 0, 0, 1])),
+            item(b"trkn", &[(0, &[0])]),
+            boxed(b"----", &own.concat()),
+        ];
+        let handler = boxed(b"hdlr", &[0; 25]);
+        let meta = [handler, boxed(b"ilst", &list.concat())].concat();
+        let expected = [
+            "TITLE=Whiplash",
+            "ARTIST=Moonforge",
+            "ARTIST=Märchen",
+            "TRACKNUMBER=3",
+            "TRACKTOTAL=12",
+            "DISCNUMBER=2",
+            "BPM=140",
+            "MOOD=Loud",
+        ];
+        assert_eq!(read(&[&[0; 4], &meta[..]].concat(), false), expected);
+        // As in QuickTime.
+        assert_eq!(read(&meta, false), expected);
+        // Those of the track itself come first.
+        assert_eq!(read(&meta, true), ["TITLE=Calypso"]);
+
+        for i in 0..meta.len() {
+            read(&meta[..i], false);
+            let mut meta = meta.clone();
+            meta[i] ^= 0x81;
+            read(&meta, false);
+        }
+    }
+
+    #[test]
+    fn tags_with_a_list_of_names() {
+        let names = [boxed(b"mdta", b"title"), boxed(b"mdta", b"com.apple.quicktime.artist")];
+        let names = boxed(b"keys", &[numbers(&[0, 2]), names.concat()].concat());
+        let list = [
+            item(&[0, 0, 0, 1], &[(1, b"Whiplash")]),
+            item(&[0, 0, 0, 2], &[(1, b"Moonforge")]),
+            item(&[0, 0, 0, 3], &[(1, b"without a name")]),
+            item(&[0; 4], &[(1, b"without a name")]),
+        ];
+        let meta = [vec![0; 4], names, boxed(b"ilst", &list.concat())].concat();
+        assert_eq!(read(&meta, false), ["TITLE=Whiplash", "ARTIST=Moonforge"]);
     }
 
     #[test]

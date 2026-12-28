@@ -56,8 +56,9 @@ impl Container {
         origin: u64,
     ) -> Result<Blocks> {
         match self {
+            Container::Ogg(ogg) => ogg.open(input),
+            Container::Matroska(matroska) => matroska.open_seekable(input, origin),
             Container::Mp4(mp4) => mp4.open_seekable(input, origin),
-            _ => self.open(input),
         }
     }
 
@@ -247,6 +248,14 @@ pub(crate) mod testing {
             rest = &rest[len..];
         }
         packets
+    }
+
+    pub(crate) fn tags<R: Read>(reader: &FlacReader<R>) -> Vec<&str> {
+        let tags = reader.metadata().iter().filter_map(|m| match m {
+            Metadata::VorbisComment(tags) => Some(&tags.comments),
+            _ => None,
+        });
+        tags.flatten().map(|t| &t[..]).collect()
     }
 
     pub(crate) fn title<R: Read>(reader: &FlacReader<R>) -> String {

@@ -6,15 +6,16 @@
 //! build a tree: it enters clusters and walks over everything else, which also
 //! suits recordings whose elements have no known size.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::container::RawInput;
 use crate::error::{Error, Result};
 use crate::metadata::{parse_header, Blocks};
+use crate::tags::{has_tags, Tags};
 
 /// Longest header of an element: an identifier and a size.
 const MAX_HEADER_LEN: usize = 12;
-/// No sensible block or list of tracks is larger.
+/// No sensible block or list is larger.
 const MAX_LEN: u64 = 1 << 28;
 
 const EBML: u32 = 0x1A45_DFA3;
@@ -23,6 +24,7 @@ const CLUSTER: u32 = 0x1F43_B675;
 const TRACKS: u32 = 0x1654_AE6B;
 const TRACK_ENTRY: u32 = 0xAE;
 const TRACK_NUMBER: u32 = 0xD7;
+const TRACK_UID: u32 = 0x73C5;
 const CODEC_ID: u32 = 0x86;
 const CODEC_PRIVATE: u32 = 0x63A2;
 const CONTENT_ENCODINGS: u32 = 0x6D80;
@@ -32,6 +34,22 @@ const ENCODING_TYPE: u32 = 0x5033;
 const COMPRESSION: u32 = 0x5034;
 const COMPRESSION_METHOD: u32 = 0x4254;
 const COMPRESSION_SETTINGS: u32 = 0x4255;
+const SEEK_HEAD: u32 = 0x114D_9B74;
+const SEEK: u32 = 0x4DBB;
+const SEEK_ID: u32 = 0x53AB;
+const SEEK_POSITION: u32 = 0x53AC;
+const INFO: u32 = 0x1549_A966;
+const TITLE: u32 = 0x7BA9;
+const TAGS: u32 = 0x1254_C367;
+const TAG: u32 = 0x7373;
+const TARGETS: u32 = 0x63C0;
+const TARGET_LEVEL: u32 = 0x68CA;
+const TARGET_TRACK: u32 = 0x63C5;
+/// Editions, chapters and attachments.
+const OTHER_TARGETS: [u32; 3] = [0x63C9, 0x63C4, 0x63C6];
+const SIMPLE_TAG: u32 = 0x67C8;
+const TAG_NAME: u32 = 0x45A3;
+const TAG_STRING: u32 = 0x4487;
 const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
@@ -41,15 +59,11 @@ const CRC32: u32 = 0xBF;
 const POSITION: u32 = 0xA7;
 const PREVIOUS_SIZE: u32 = 0xAB;
 
-/// Other elements to walk over: SeekHead, Info, Cues, Chapters, Tags and
-/// Attachments in the segment, SilentTracks and EncryptedBlock in clusters,
+/// Other elements to walk over: Cues, Chapters and Attachments in the segment, SilentTracks and EncryptedBlock in clusters,
 /// and what a BlockGroup holds next to its block.
-const OTHERS: [u32; 18] = [
-    0x114D_9B74,
-    0x1549_A966,
+const OTHERS: [u32; 15] = [
     0x1C53_BB6B,
     0x1043_A770,
-    0x1254_C367,
     0x1941_A469,
     0x5854,
     0xAF,
@@ -99,7 +113,7 @@ fn read_number(data: &[u8]) -> Option<(u64, usize)> {
 
 /// Goes through the elements in `data`, each with its contents. Stops at
 /// anything malformed.
-fn children(mut data: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+fn children(mut data: &[u8]) -> impl Iterator<Item = (u32, &[u8])> + Clone {
     std::iter::from_fn(move || {
         let element = Element::parse(data)?;
         let size = usize::try_from(element.size?).ok()?;
@@ -123,11 +137,27 @@ fn unsigned(data: &[u8]) -> u64 {
     data.iter().fold(0, |n, &b| n << 8 | u64::from(b))
 }
 
+fn text(data: &[u8]) -> String {
+    String::from_utf8_lossy(data).trim_end_matches('\0').into()
+}
+
+/// What comes before the audio of a segment.
+struct Start {
+    blocks: Blocks,
+    title: Option<String>,
+    /// Contents of all lists of tags so far.
+    tags: Vec<u8>,
+    /// Where a list of tags is, according to the index.
+    tags_at: Option<u64>,
+}
+
 /// Reads one of the tracks in a Matroska file.
 pub(crate) struct Matroska {
     raw: RawInput,
     /// Number of the track to read.
     track: u64,
+    /// Another number, which tags use to name the track.
+    track_uid: u64,
     /// What every frame starts with, if that was removed from them.
     prefix: Vec<u8>,
     /// Where the segment ends, if known.
@@ -151,6 +181,7 @@ impl Matroska {
         Matroska {
             raw,
             track: 0,
+            track_uid: 0,
             prefix: Vec::new(),
             segment_end: None,
             cluster_end: None,
@@ -180,7 +211,33 @@ impl Matroska {
     }
 
     pub(crate) fn open(&mut self, input: &mut impl Read) -> Result<Blocks> {
-        self.open_segment(input)?.ok_or(Error::NotFlac)
+        let mut start = self.open_segment(input)?.ok_or(Error::NotFlac)?;
+        self.add_tags(&mut start);
+        Ok(start.blocks)
+    }
+
+    /// Does the same, and also finds tags at the end of the file. `origin` is
+    /// where positions start to count in the input.
+    pub(crate) fn open_seekable(
+        &mut self,
+        input: &mut (impl Read + Seek),
+        origin: u64,
+    ) -> Result<Blocks> {
+        let mut start = self.open_segment(input)?.ok_or(Error::NotFlac)?;
+        let tags_at = start.tags_at.filter(|_| start.tags.is_empty() && !has_tags(&start.blocks));
+        if let Some(position) = tags_at.and_then(|at| origin.checked_add(at)) {
+            let back = self.raw.position();
+            input.seek(SeekFrom::Start(position))?;
+            self.raw.reset(position - origin);
+            self.raw.fill(input, MAX_HEADER_LEN)?;
+            if let Some(element) = Element::parse(self.raw.available()).filter(|e| e.id == TAGS) {
+                start.tags = self.take_contents(input, element)?.unwrap_or_default();
+            }
+            input.seek(SeekFrom::Start(origin + back))?;
+            self.raw.reset(back);
+        }
+        self.add_tags(&mut start);
+        Ok(start.blocks)
     }
 
     pub(crate) fn open_next(&mut self, input: &mut impl Read) -> Result<Option<Blocks>> {
@@ -196,14 +253,16 @@ impl Matroska {
             if !next.is_some_and(|e| e.id == EBML || e.id == SEGMENT) {
                 return Ok(None);
             }
-            if let Some(blocks) = self.open_segment(input)? {
-                return Ok(Some(blocks));
+            if let Some(mut start) = self.open_segment(input)? {
+                self.add_tags(&mut start);
+                return Ok(Some(start.blocks));
             }
         }
     }
 
-    /// Reads the start of a segment. Returns `None` if there is no FLAC in it.
-    fn open_segment(&mut self, input: &mut impl Read) -> Result<Option<Blocks>> {
+    /// Reads a segment up to its first cluster. Returns `None` if there is no
+    /// FLAC in it.
+    fn open_segment(&mut self, input: &mut impl Read) -> Result<Option<Start>> {
         self.segment_end = None;
         self.cluster_end = None;
         self.first_cluster = None;
@@ -211,29 +270,124 @@ impl Matroska {
         self.gap = false;
         self.clear_body();
         let bad = Error::Invalid("damaged start of a Matroska file");
+        let mut blocks = None;
+        let (mut title, mut tags, mut tags_at) = (None, Vec::new(), None);
+        let mut contents_start = 0;
         loop {
             self.raw.fill(input, MAX_HEADER_LEN)?;
-            let Some(element) = Element::parse(self.raw.available()) else { return Err(bad) };
+            // With a track, the rest is for `load_block` to judge.
+            let at_end = self.segment_end.is_some_and(|end| self.raw.position() >= end);
+            let element = Element::parse(self.raw.available()).filter(|_| !at_end);
+            let Some(element) = element else {
+                if blocks.is_some() {
+                    break;
+                }
+                return Err(bad);
+            };
             let Element { id, header_len, size } = element;
             match (id, size) {
+                (CLUSTER, _) => break,
+                (SEGMENT | EBML, _) if blocks.is_some() => break,
                 (SEGMENT, _) => {
                     self.raw.skip(header_len as u64);
-                    self.segment_end = size.map(|s| self.raw.position().saturating_add(s));
+                    contents_start = self.raw.position();
+                    self.segment_end = size.map(|s| contents_start.saturating_add(s));
                 }
-                (CLUSTER, _) => return Ok(None),
-                (TRACKS, Some(size)) if size <= MAX_LEN => {
-                    let len = header_len + size as usize;
-                    if !self.raw.fill(input, len)? {
-                        return Err(Error::UnexpectedEnd);
+                (TRACKS, _) if blocks.is_none() => {
+                    let tracks = self.take_contents(input, element)?;
+                    blocks = self.choose_track(&tracks.ok_or(Error::UnexpectedEnd)?)?;
+                    if blocks.is_none() {
+                        return Ok(None);
                     }
-                    let tracks = self.raw.available()[header_len..len].to_vec();
-                    self.raw.skip(len as u64);
-                    return self.choose_track(&tracks);
+                }
+                (INFO, _) => {
+                    let info = self.take_contents(input, element)?.unwrap_or_default();
+                    title = child(&info, TITLE).map(text);
+                }
+                (TAGS, _) => tags.extend(self.take_contents(input, element)?.unwrap_or_default()),
+                (SEEK_HEAD, _) => {
+                    let list = self.take_contents(input, element)?.unwrap_or_default();
+                    let id = TAGS.to_be_bytes();
+                    let entry = children(&list)
+                        .find(|c| c.0 == SEEK && child(c.1, SEEK_ID) == Some(&id[..]))
+                        .and_then(|c| child(c.1, SEEK_POSITION));
+                    tags_at = entry.and_then(|at| contents_start.checked_add(unsigned(at)));
                 }
                 (_, Some(size)) => self.raw.skip((header_len as u64).saturating_add(size)),
+                _ if blocks.is_some() => break,
                 _ => return Err(bad),
             }
         }
+        Ok(blocks.map(|blocks| Start { blocks, title, tags, tags_at }))
+    }
+
+    /// Reads the element that is next in the input. Returns `None` if it is cut
+    /// off or far too large.
+    fn take_contents(
+        &mut self,
+        input: &mut impl Read,
+        element: Element,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Element { header_len, size, .. } = element;
+        let size = size.unwrap_or(u64::MAX);
+        if size > MAX_LEN {
+            self.raw.skip(header_len as u64);
+            return Ok(None);
+        }
+        let len = header_len + size as usize;
+        let complete = self.raw.fill(input, len)?;
+        let contents = complete.then(|| self.raw.available()[header_len..len].to_vec());
+        self.raw.skip(len as u64);
+        Ok(contents)
+    }
+
+    /// Adds the tags that belong to the track.
+    fn add_tags(&self, start: &mut Start) {
+        let level = |targets| child(targets, TARGET_LEVEL).map_or(50, unsigned);
+        let fits = |targets| {
+            let others =
+                children(targets).any(|c| OTHER_TARGETS.contains(&c.0) && unsigned(c.1) != 0);
+            let mut tracks = children(targets).filter(|c| c.0 == TARGET_TRACK);
+            // Zero stands for all tracks.
+            let all = tracks.clone().next().is_none();
+            !others && (all || tracks.any(|c| [0, self.track_uid].contains(&unsigned(c.1))))
+        };
+        let list: Vec<_> = children(&start.tags)
+            .filter(|c| c.0 == TAG)
+            .map(|(_, tag)| (child(tag, TARGETS).unwrap_or_default(), tag))
+            .filter(|(targets, _)| fits(targets))
+            .map(|(targets, tag)| (level(targets), tag))
+            .collect();
+        // Level 30 is for a song, 50 for an album. Many programs use 50, which
+        // is the default, for everything. Only if there are tags for the song
+        // too can those for the album be taken at their word.
+        let has_levels = list.iter().any(|t| t.0 == 30);
+        let mut tags = Tags::default();
+        for &(level, tag) in &list {
+            for (_, simple) in children(tag).filter(|c| c.0 == SIMPLE_TAG) {
+                let (Some(name), Some(value)) =
+                    (child(simple, TAG_NAME), child(simple, TAG_STRING))
+                else {
+                    continue;
+                };
+                let (name, value) = (text(name), text(value));
+                let name = match &name[..] {
+                    _ if !has_levels || level < 50 => &name,
+                    // A collection of albums.
+                    _ if level > 50 => continue,
+                    "TITLE" => "ALBUM",
+                    "ARTIST" => "ALBUMARTIST",
+                    "PART_NUMBER" => "DISCNUMBER",
+                    // The number of songs, not of discs.
+                    _ => &name,
+                };
+                tags.push(name, &value);
+            }
+        }
+        if let Some(title) = start.title.as_ref().filter(|_| !tags.has("TITLE")) {
+            tags.push("TITLE", title);
+        }
+        tags.add_to(&mut start.blocks);
     }
 
     fn choose_track(&mut self, tracks: &[u8]) -> Result<Option<Blocks>> {
@@ -246,6 +400,7 @@ impl Matroska {
             return Err(bad);
         };
         self.track = unsigned(number);
+        self.track_uid = child(entry, TRACK_UID).map_or(0, unsigned);
         self.prefix.clear();
         let encodings = child(entry, CONTENT_ENCODINGS).unwrap_or_default();
         for (_, encoding) in children(encodings).filter(|c| c.0 == CONTENT_ENCODING) {
@@ -354,7 +509,8 @@ impl Matroska {
                         return Ok(true);
                     }
                 }
-                TRACKS | TIMESTAMP | VOID | CRC32 | POSITION | PREVIOUS_SIZE => {
+                SEEK_HEAD | INFO | TRACKS | TAGS | TIMESTAMP | VOID | CRC32 | POSITION
+                | PREVIOUS_SIZE => {
                     self.raw.skip(len.unwrap_or(0));
                 }
                 _ if OTHERS.contains(&id) || self.cluster_end.is_some() => {
@@ -490,7 +646,7 @@ fn split_block(block: &[u8]) -> Option<Vec<&[u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container::testing::{check, noise, packets, title, MONO, STEREO};
+    use crate::container::testing::{check, noise, packets, tags, title, MONO, STEREO};
     use crate::reader::FlacReader;
     use crate::writer::AudioFormat;
     use std::io::Cursor;
@@ -634,6 +790,145 @@ mod tests {
             assert_eq!(check(&mut reader, &samples), (samples.len(), 0));
             assert_eq!(reader.md5_matches(), Some(true));
             assert!(!reader.next_stream().unwrap());
+        }
+    }
+
+    /// A tag with a level, or none for 0, and one more target.
+    fn tag(level: u8, target: (u32, u8), tags: &[(&str, &str)]) -> Vec<u8> {
+        let mut targets = element(target.0, &[target.1]);
+        if level != 0 {
+            targets.extend(element(TARGET_LEVEL, &[level]));
+        }
+        let mut tag = element(TARGETS, &targets);
+        for (name, value) in tags {
+            let name = element(TAG_NAME, name.as_bytes());
+            tag.extend(element(
+                SIMPLE_TAG,
+                &[name, element(TAG_STRING, value.as_bytes())].concat(),
+            ));
+        }
+        element(TAG, &tag)
+    }
+
+    /// A file with a list of tags in front of the audio or at the end.
+    fn tagged(list: &[Vec<u8>], at_end: bool, own_title: bool, samples: &[i32]) -> Vec<u8> {
+        let packets = packets(MONO, samples, "Calypso");
+        let mut header = packets[0][9..].to_vec();
+        if own_title {
+            header = [&header, &packets[1][..], &packets[2]].concat();
+        } else {
+            // The last block.
+            header[4] |= 0x80;
+        }
+        let track = [
+            element(TRACK_NUMBER, &[1]),
+            element(TRACK_UID, &[77]),
+            element(CODEC_ID, b"A_FLAC"),
+            element(CODEC_PRIVATE, &header),
+        ];
+        let blocks: Vec<_> =
+            packets[3..].iter().map(|p| block(1, std::slice::from_ref(p), PLAIN)).collect();
+        let cluster = element(CLUSTER, &blocks.concat());
+        let info = element(INFO, &element(TITLE, b"Whiplash\0"));
+        let tracks = element(TRACKS, &element(TRACK_ENTRY, &track.concat()));
+        let list = element(TAGS, &list.concat());
+        let index = |position: u64| {
+            let entry = [
+                element(SEEK_ID, &TAGS.to_be_bytes()),
+                element(SEEK_POSITION, &position.to_be_bytes()),
+            ];
+            element(SEEK_HEAD, &element(SEEK, &entry.concat()))
+        };
+        let segment = if at_end {
+            let before = index(0).len() + info.len() + tracks.len() + cluster.len();
+            [index(before as u64), info, tracks, cluster, list].concat()
+        } else {
+            [info, tracks, list, cluster].concat()
+        };
+        [element(EBML, &[]), element(SEGMENT, &segment)].concat()
+    }
+
+    #[test]
+    fn tags_outside_of_the_track() {
+        let samples = noise(20_000, 14);
+        let list = [
+            tag(0, (TARGET_TRACK, 0), &[("ARTIST", "Moonforge"), ("ALBUM_ARTIST", "Märchen")]),
+            tag(0, (TARGET_TRACK, 77), &[("PART_NUMBER", "3"), ("DURATION", "00:01\0")]),
+            tag(0, (TARGET_TRACK, 78), &[("GENRE", "of another track")]),
+            tag(0, (OTHER_TARGETS[1], 5), &[("GENRE", "of a chapter")]),
+        ];
+        let all = ["ARTIST=Moonforge", "ALBUMARTIST=Märchen", "TRACKNUMBER=3", "TITLE=Whiplash"];
+        for at_end in [false, true] {
+            let file = tagged(&list, at_end, false, &samples);
+            let mut input = Cursor::new([b"junk", &file[..]].concat());
+            input.set_position(4);
+            let mut reader = FlacReader::new_seekable(input).unwrap();
+            assert_eq!(tags(&reader), all);
+            assert_eq!(check(&mut reader, &samples), (samples.len(), 0));
+            assert_eq!(reader.seek(5000).unwrap(), 5000);
+
+            // Without seeking, what is at the end stays unknown.
+            let mut reader = FlacReader::new(&file[..]).unwrap();
+            assert_eq!(tags(&reader), if at_end { &all[3..] } else { &all[..] });
+            assert_eq!(check(&mut reader, &samples), (samples.len(), 0));
+
+            // Those of the track itself come first.
+            let file = tagged(&list, at_end, true, &samples);
+            let reader = FlacReader::new_seekable(Cursor::new(file)).unwrap();
+            assert_eq!(tags(&reader), ["TITLE=Calypso"]);
+        }
+    }
+
+    #[test]
+    fn tags_of_an_album_and_a_song() {
+        let samples = noise(2000, 14);
+        let of = |level, tags| tag(level, (TARGET_TRACK, 0), tags);
+        let album = [("TITLE", "Overdrive"), ("ARTIST", "Various"), ("PART_NUMBER", "2")];
+        let song = [("TITLE", "Whiplash"), ("ARTIST", "Moonforge"), ("PART_NUMBER", "3")];
+        let read = |list: &[Vec<u8>]| {
+            let file = tagged(list, false, false, &samples);
+            let reader = FlacReader::new(&file[..]).unwrap();
+            tags(&reader).join(", ")
+        };
+        assert_eq!(
+            read(&[of(70, &[("TITLE", "Box")]), of(0, &album), of(30, &song)]),
+            "ALBUM=Overdrive, ALBUMARTIST=Various, DISCNUMBER=2, \
+             TITLE=Whiplash, ARTIST=Moonforge, TRACKNUMBER=3"
+        );
+        assert_eq!(read(&[of(50, &song)]), "TITLE=Whiplash, ARTIST=Moonforge, TRACKNUMBER=3");
+    }
+
+    #[test]
+    fn damaged_tags() {
+        let samples = noise(5000, 14);
+        let list = [tag(30, (TARGET_TRACK, 77), &[("ARTIST", "Moonforge")])];
+        for at_end in [false, true] {
+            let file = tagged(&list, at_end, false, &samples);
+            let find = |id: u32| file.windows(4).rposition(|w| w == id.to_be_bytes()).unwrap();
+            let start = find(TAGS);
+            let len = element(TAGS, &list.concat()).len();
+            // Behind the audio, even its header may be damaged.
+            for i in start + if at_end { 0 } else { 12 }..start + len {
+                for bit in 0..8 {
+                    let mut file = file.clone();
+                    file[i] ^= 1 << bit;
+                    let mut reader = FlacReader::new_seekable(Cursor::new(file)).unwrap();
+                    assert_eq!(check(&mut reader, &samples).0, samples.len());
+                }
+            }
+            if at_end {
+                // The end is missing, or the index points nowhere.
+                let cut = &file[..start + 20];
+                let mut reader = FlacReader::new_seekable(Cursor::new(cut)).unwrap();
+                assert_eq!(tags(&reader), ["TITLE=Whiplash"]);
+                assert_eq!(check(&mut reader, &samples).0, samples.len());
+                let mut file = file.clone();
+                let position = file.windows(2).position(|w| w == id(SEEK_POSITION)).unwrap() + 10;
+                file[position..position + 8].fill(0x7F);
+                let mut reader = FlacReader::new_seekable(Cursor::new(file)).unwrap();
+                assert_eq!(tags(&reader), ["TITLE=Whiplash"]);
+                assert_eq!(check(&mut reader, &samples).0, samples.len());
+            }
         }
     }
 

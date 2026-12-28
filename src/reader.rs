@@ -166,6 +166,10 @@ impl<R: Read> FlacReader<R> {
     }
 
     /// All metadata blocks except for STREAMINFO, in their original order.
+    ///
+    /// Matroska and MP4 often keep the tags outside of the FLAC stream. If it
+    /// has none itself, those are here as a [`Metadata::VorbisComment`], with
+    /// names as they are usual in FLAC.
     pub fn metadata(&self) -> &[Metadata] {
         &self.metadata
     }
@@ -263,7 +267,9 @@ impl<R: Read> FlacReader<R> {
 
 impl<R: Read + Seek> FlacReader<R> {
     /// Does the same as [`new`](Self::new), but can also read MP4 files that
-    /// have their index at the end, as most have. Use this for files.
+    /// have their index at the end, as most have, and finds the tags of Matroska
+    /// files that have them at the end. That is not done for further streams
+    /// that [`next_stream`](Self::next_stream) finds. Use this for files.
     pub fn new_seekable(input: R) -> Result<Self> {
         let mut input = Input::new(input);
         skip_id3v2(&mut input)?;
