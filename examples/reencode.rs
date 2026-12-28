@@ -36,6 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut metadata = reader.metadata().to_vec();
     metadata.retain(|m| !matches!(m, Metadata::SeekTable(_)));
 
+    let options = options.for_sample_rate(format.sample_rate);
     let writer = FlacWriter::new(File::create_new(output)?, format, options, &metadata)?;
     let mut writer = writer.with_threads(threads);
     let mut samples = 0;

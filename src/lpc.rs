@@ -6,6 +6,9 @@
 /// Largest order the format allows.
 pub(crate) const MAX_ORDER: usize = 32;
 
+/// Numbers of bits to try for the coefficients. The format allows up to 15.
+const PRECISIONS: std::ops::RangeInclusive<u32> = 7..=15;
+
 /// A predictor as FLAC stores it.
 #[derive(Clone, Debug)]
 pub(crate) struct Predictor {
@@ -38,9 +41,7 @@ pub(crate) fn find_predictor(
 ) -> Option<Predictor> {
     let max_order = max_order.min(MAX_ORDER).min(samples.len().checked_sub(1)?);
     let correlation = autocorrelation(samples, window, max_order, scratch);
-    let precision = if bits > 17 { 14 } else { samples.len().ilog2().clamp(7, 13) };
-    let coefs = solve(&correlation[..=max_order], samples.len(), bits + precision)?;
-    quantize(&coefs, precision)
+    solve(&correlation[..=max_order], samples.len(), bits)
 }
 
 fn autocorrelation(
@@ -83,15 +84,26 @@ fn autocorrelation(
 
 /// Solves for the coefficients with the Levinson-Durbin recursion, which passes
 /// through all lower orders on its way. Returns those of the order that is
-/// expected to take the least space if each coefficient costs `order_cost`
-/// bits.
-fn solve(correlation: &[f64], len: usize, order_cost: u32) -> Option<Vec<f64>> {
+/// expected to take the least space for `len` samples of `bits` bits. With steep
+/// spectra, as in audio with high sample rates, long predictors lose a lot when
+/// their coefficients are rounded, so that is part of the expectation.
+fn solve(correlation: &[f64], len: usize, bits: u32) -> Option<Predictor> {
+    // Good enough to compare the orders. The best is looked for at the end.
+    let precision = if bits > 17 { 14 } else { len.ilog2().clamp(7, 13) };
+    // Bits for the residual, from the size of a Rice code for values that
+    // follow a Laplace distribution, and for the predictor.
+    let cost = |error: f64, order: usize, precision: u32| {
+        let variance = error.max(0.0) / len as f64;
+        let each = (0.5 * (variance * 0.24).log2()).max(0.0) + 1.0;
+        each * len as f64 + f64::from(bits + precision) * order as f64
+    };
     let mut error = correlation[0];
     if error.is_nan() || error <= 0.0 {
         return None;
     }
     let mut coefs: Vec<f64> = Vec::with_capacity(correlation.len());
-    let mut best = (f64::INFINITY, Vec::new());
+    let mut best: Option<(f64, Predictor)> = None;
+    let mut best_exact = (0.0, Vec::new());
     for order in 1..correlation.len() {
         let past = correlation[1..order].iter().rev();
         let predicted: f64 = coefs.iter().zip(past).map(|(c, r)| c * r).sum();
@@ -103,18 +115,43 @@ fn solve(correlation: &[f64], len: usize, order_cost: u32) -> Option<Vec<f64>> {
         coefs.push(reflection);
         error *= 1.0 - reflection * reflection;
 
-        // Size of a Rice code for values that follow a Laplace distribution.
-        let variance = error.max(0.0) / len as f64;
-        let bits = (0.5 * (variance * 0.24).log2()).max(0.0) + 1.0;
-        let cost = bits * len as f64 + f64::from(order_cost) * order as f64;
-        if cost < best.0 {
-            best = (cost, coefs.clone());
+        if let Some(p) = quantize(&coefs, precision) {
+            let cost = cost(error + rounding_error(&coefs, &p, correlation), order, precision);
+            if cost.is_finite() && best.as_ref().is_none_or(|b| cost < b.0) {
+                best = Some((cost, p));
+                best_exact = (error, coefs.clone());
+            }
         }
         if error.is_nan() || error <= 0.0 {
             break;
         }
     }
-    best.0.is_finite().then_some(best.1)
+    let (error, coefs) = best_exact;
+    for precision in PRECISIONS {
+        let Some(p) = quantize(&coefs, precision) else { continue };
+        let cost = cost(error + rounding_error(&coefs, &p, correlation), coefs.len(), precision);
+        if best.as_ref().is_some_and(|b| cost < b.0) {
+            best = Some((cost, p));
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// How much rounding the coefficients adds to the squared error of the
+/// predictions.
+fn rounding_error(exact: &[f64], rounded: &Predictor, correlation: &[f64]) -> f64 {
+    let scale = 1.0 / f64::from(1u32 << rounded.shift);
+    let mut change = [0.0; MAX_ORDER];
+    for ((d, e), &r) in change.iter_mut().zip(exact).zip(&rounded.coefs) {
+        *d = f64::from(r) * scale - e;
+    }
+    // The error is smallest for the exact ones. Around them it grows with
+    // the square of the change.
+    let change = &change[..exact.len()];
+    let products =
+        |lag: usize| -> f64 { change[lag..].iter().zip(change).map(|(a, b)| a * b).sum() };
+    let others: f64 = (1..change.len()).map(|lag| products(lag) * correlation[lag]).sum();
+    products(0) * correlation[0] + 2.0 * others
 }
 
 /// Turns coefficients into whole numbers of `precision` bits.
@@ -221,5 +258,51 @@ mod tests {
         let p = find_predictor(&samples, &window, 16, 8, &mut Vec::new()).unwrap();
         let residual = residual(&samples, &p, 16).unwrap();
         assert!(residual.iter().all(|r| r.abs() < 20));
+    }
+
+    #[test]
+    fn rounding_error_matches_its_definition() {
+        let samples: Vec<i32> = (0..200).map(|i| (i * i * 7919) % 201 - 100).collect();
+        let window = tukey_window(samples.len(), 0.5);
+        let correlation = autocorrelation(&samples, &window, 6, &mut Vec::new());
+        let exact = [0.9, -0.35, 0.21, 0.04, -0.11, 0.06];
+        let rounded = quantize(&exact, 5).unwrap();
+        let scale = f64::from(1 << rounded.shift);
+        let changes: Vec<f64> =
+            exact.iter().zip(&rounded.coefs).map(|(e, &r)| f64::from(r) / scale - e).collect();
+        let mut expected = 0.0;
+        for (i, a) in changes.iter().enumerate() {
+            for (j, b) in changes.iter().enumerate() {
+                expected += a * b * correlation[i.abs_diff(j)];
+            }
+        }
+        let result = rounding_error(&exact, &rounded, &correlation);
+        assert!(expected > 0.0 && (result / expected - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn longer_predictors_are_no_worse_for_steep_spectra() {
+        // Noise with almost nothing left of its high frequencies, as in audio
+        // with a high sample rate.
+        let mut noise = 1u32;
+        let mut stages = [0.0; 24];
+        let samples: Vec<i32> = (0..8192)
+            .map(|_| {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let mut value = f64::from(noise as i32) / 300.0;
+                for stage in &mut stages {
+                    *stage += 0.5 * (value - *stage);
+                    value = *stage;
+                }
+                value as i32
+            })
+            .collect();
+        let window = tukey_window(samples.len(), 0.5);
+        let size = |max_order| {
+            let p = find_predictor(&samples, &window, 24, max_order, &mut Vec::new()).unwrap();
+            let residual = residual(&samples, &p, 24).unwrap();
+            residual.iter().map(|r| f64::from(r.abs())).sum::<f64>()
+        };
+        assert!(size(32) < 1.1 * size(12), "{} {}", size(32), size(12));
     }
 }

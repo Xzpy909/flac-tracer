@@ -51,8 +51,10 @@ writer.finish()?;
 ```
 
 There are three presets: `FAST`, `BALANCED` (the default) and `SMALLEST`. The
-audio is the same with each of them. `with_threads` makes the writer use several
-processor cores for the same output.
+audio is the same with each of them. With `for_sample_rate`, as in
+`EncoderOptions::SMALLEST.for_sample_rate(96000)`, files with more than 48 kHz
+get smaller still. `with_threads` makes the writer use several processor cores
+for the same output.
 
 ## Not supported
 
