@@ -1,10 +1,15 @@
 //! Encoding of one channel of a frame.
 
+use std::borrow::Cow;
 use std::ops::Sub;
 
 use crate::bits::BitWriter;
 use crate::lpc::{self, Predictor};
 use crate::rice::{self, RicePlan};
+
+/// Limit for the partitions while predictors are compared. Smaller ones hardly
+/// change which is best.
+const COMPARE_PARTITION_ORDER: u32 = 6;
 
 /// How much effort to put into a subframe.
 pub(crate) struct Effort {
@@ -12,6 +17,9 @@ pub(crate) struct Effort {
     pub(crate) max_partition_order: u32,
     /// Windows to try for the linear prediction, as long as a block.
     pub(crate) windows: Vec<Vec<f64>>,
+    /// Stereo modes that look worse than the best by this many bits per sample
+    /// are not tried.
+    pub(crate) mode_tolerance: f64,
 }
 
 /// A subframe that is ready to be written.
@@ -38,8 +46,9 @@ enum Kind {
 }
 
 impl Subframe {
-    /// Finds a small representation of `samples`, which have `bits` bits.
-    pub(crate) fn new(samples: &[i32], bits: u32, effort: &Effort) -> Self {
+    /// Finds a small representation of `samples`, which have `bits` bits. Only
+    /// the first of the windows is used, and small partitions are left out.
+    pub(crate) fn new(samples: &[i32], bits: u32, fixed: FixedOrder, effort: &Effort) -> Self {
         if samples.iter().all(|&s| s == samples[0]) {
             let cost = 8 + u64::from(bits);
             return Subframe { cost, bits, wasted: 0, kind: Kind::Constant(samples[0]) };
@@ -47,47 +56,85 @@ impl Subframe {
         // Zero bits at the end of all samples need not be stored. There are
         // fewer than `bits` of them, as not all samples are zero.
         let wasted = samples.iter().fold(0, |all, s| all | s).trailing_zeros();
-        let shifted: Vec<i32>;
-        let samples = if wasted > 0 {
-            shifted = samples.iter().map(|s| s >> wasted).collect();
-            &shifted
-        } else {
-            samples
-        };
+        let samples = without_wasted_bits(samples, wasted);
         let bits = bits - wasted;
 
-        let mut candidates = Vec::new();
-        if let Some((order, residual)) = fixed_residual(samples, bits) {
-            candidates.push((None, order, residual));
-        }
+        let mut subframe = Subframe {
+            cost: 8 + u64::from(wasted) + u64::from(bits) * samples.len() as u64,
+            bits,
+            wasted,
+            kind: Kind::Verbatim(samples.to_vec()),
+        };
         if effort.max_lpc_order > 0 {
-            let mut scratch = Vec::new();
-            for window in &effort.windows {
-                let order = effort.max_lpc_order;
-                let found = lpc::find_predictor(samples, window, bits, order, &mut scratch);
-                let Some(predictor) = found else { continue };
-                if let Some(residual) = lpc::residual(samples, &predictor, bits) {
-                    let order = predictor.coefs.len();
-                    candidates.push((Some(predictor), order, residual));
-                }
+            subframe.try_window(&samples, &effort.windows[0], effort);
+        }
+        // A closer look is only worth it if the residual is not clearly larger.
+        let worth_it = match &subframe.kind {
+            Kind::Predicted { residual, .. } => {
+                let other: u64 = residual.iter().map(|r| u64::from(r.unsigned_abs())).sum();
+                fixed.sum >> wasted <= other / 2 * 3
+            }
+            _ => true,
+        };
+        if worth_it {
+            if let Some(residual) = fixed_residual(&samples, bits, fixed.order) {
+                subframe.try_residual(&samples, None, fixed.order, residual, effort);
             }
         }
+        subframe
+    }
 
-        let header = 8 + u64::from(wasted);
-        let mut cost = header + u64::from(bits) * samples.len() as u64;
-        let mut kind = None;
-        for (predictor, order, residual) in candidates {
-            let rice = rice::plan(&residual, order, effort.max_partition_order);
-            let coefs = predictor.as_ref().map_or(0, |p| 9 + p.precision as u64 * order as u64);
-            let total = (header + u64::from(bits) * order as u64 + coefs).saturating_add(rice.cost);
-            if total < cost {
-                cost = total;
-                let warm_up = samples[..order].to_vec();
-                kind = Some(Kind::Predicted { predictor, warm_up, residual, rice });
+    /// Tries all the other windows.
+    pub(crate) fn improve(&mut self, samples: &[i32], effort: &Effort) {
+        if effort.max_lpc_order > 0 && !matches!(self.kind, Kind::Constant(_)) {
+            let samples = without_wasted_bits(samples, self.wasted);
+            for window in effort.windows.iter().skip(1) {
+                self.try_window(&samples, window, effort);
             }
         }
-        let kind = kind.unwrap_or_else(|| Kind::Verbatim(samples.to_vec()));
-        Subframe { cost, bits, wasted, kind }
+    }
+
+    /// Splits the residual into partitions as small as allowed.
+    pub(crate) fn finish(&mut self, effort: &Effort) {
+        if effort.max_partition_order <= COMPARE_PARTITION_ORDER {
+            return;
+        }
+        if let Kind::Predicted { warm_up, residual, rice, .. } = &mut self.kind {
+            let better = rice::plan(residual, warm_up.len(), effort.max_partition_order);
+            self.cost = self.cost - rice.cost + better.cost;
+            *rice = better;
+        }
+    }
+
+    fn try_window(&mut self, samples: &[i32], window: &[f64], effort: &Effort) {
+        let order = effort.max_lpc_order;
+        let found = lpc::find_predictor(samples, window, self.bits, order, &mut Vec::new());
+        let Some(predictor) = found else { return };
+        if let Some(residual) = lpc::residual(samples, &predictor, self.bits) {
+            let order = predictor.coefs.len();
+            self.try_residual(samples, Some(predictor), order, residual, effort);
+        }
+    }
+
+    /// Uses this residual if it takes less space.
+    fn try_residual(
+        &mut self,
+        samples: &[i32],
+        predictor: Option<Predictor>,
+        order: usize,
+        residual: Vec<i32>,
+        effort: &Effort,
+    ) {
+        let max_partition_order = effort.max_partition_order.min(COMPARE_PARTITION_ORDER);
+        let rice = rice::plan(&residual, order, max_partition_order);
+        let coefs = predictor.as_ref().map_or(0, |p| 9 + p.precision as u64 * order as u64);
+        let other = 8 + u64::from(self.wasted) + u64::from(self.bits) * order as u64 + coefs;
+        let cost = other.saturating_add(rice.cost);
+        if cost < self.cost {
+            self.cost = cost;
+            let warm_up = samples[..order].to_vec();
+            self.kind = Kind::Predicted { predictor, warm_up, residual, rice };
+        }
     }
 
     pub(crate) fn write(&self, out: &mut BitWriter) {
@@ -127,37 +174,85 @@ impl Subframe {
     }
 }
 
-/// Picks the fixed predictor that leaves the smallest residual. Returns its
-/// order with the residual, or `None` if even that is too large for FLAC.
-fn fixed_residual(samples: &[i32], bits: u32) -> Option<(usize, Vec<i32>)> {
-    // Each order is the difference of neighbors in the one below. The
-    // differences can grow by a bit each time.
-    if bits + 4 < 32 {
-        return smallest_difference(samples.to_vec(), |r| r.unsigned_abs().into());
+fn without_wasted_bits(samples: &[i32], wasted: u32) -> Cow<'_, [i32]> {
+    if wasted > 0 {
+        samples.iter().map(|s| s >> wasted).collect()
+    } else {
+        samples.into()
     }
-    let samples = samples.iter().map(|&s| i64::from(s)).collect();
-    let (order, residual) = smallest_difference(samples, |r| r.unsigned_abs())?;
-    let fits = residual.iter().all(|r| r.unsigned_abs() < 1 << 31);
-    fits.then(|| (order, residual.iter().map(|&r| r as i32).collect()))
 }
 
-/// Takes the difference of neighbors up to four times. Returns how often was
-/// best, and the result.
-fn smallest_difference<T: Copy + Sub<Output = T>>(
-    samples: Vec<T>,
-    size: impl Fn(T) -> u64,
-) -> Option<(usize, Vec<T>)> {
-    let max_order = 4.min(samples.len().checked_sub(1)?);
-    let mut best = (u64::MAX, 0, Vec::new());
-    let mut current = samples;
-    for order in 0..=max_order {
-        let next = current.windows(2).map(|w| w[1] - w[0]).collect();
-        // The first four samples do not count, as not all orders have them.
-        let sum = current.iter().skip(4 - order).map(|&r| size(r)).sum();
-        if sum < best.0 {
-            best = (sum, order, current);
-        }
-        current = next;
+/// The fixed predictor that suits a channel best.
+#[derive(Clone, Copy)]
+pub(crate) struct FixedOrder {
+    order: usize,
+    /// The sum of all absolute values in its residual.
+    pub(crate) sum: u64,
+}
+
+impl FixedOrder {
+    pub(crate) fn find(samples: &[i32], bits: u32) -> Self {
+        // Each order is the difference of neighbors in the one below. The
+        // differences can grow by a bit each time.
+        let sums =
+            if bits <= 25 { difference_sums(samples, bits) } else { wide_difference_sums(samples) };
+        let possible = 5.min(samples.len());
+        let (order, &sum) =
+            sums[..possible].iter().enumerate().min_by_key(|s| s.1).unwrap_or((0, &0));
+        FixedOrder { order, sum }
     }
-    Some((best.1, best.2))
+}
+
+/// Sums of the absolute differences of order 0 to 4. The first four samples do
+/// not count, as not all orders have them.
+fn difference_sums(samples: &[i32], bits: u32) -> [u64; 5] {
+    // Few enough for a sum of 32 bits, as the largest is below 2^(bits + 3).
+    let len = 256.min(1 << (28 - bits));
+    let mut sums = [0; 5];
+    for start in (4..samples.len()).step_by(len) {
+        let part = &samples[start - 4..samples.len().min(start + len)];
+        let mut part_sums = [0u32; 5];
+        for w in part.windows(5) {
+            let [a, b, c, d, e] = [w[0], w[1], w[2], w[3], w[4]];
+            let (a1, b1, c1, d1) = (b - a, c - b, d - c, e - d);
+            let (a2, b2, c2) = (b1 - a1, c1 - b1, d1 - c1);
+            let (a3, b3) = (b2 - a2, c2 - b2);
+            for (sum, value) in part_sums.iter_mut().zip([e, d1, c2, b3, b3 - a3]) {
+                *sum += value.unsigned_abs();
+            }
+        }
+        for (sum, part) in sums.iter_mut().zip(part_sums) {
+            *sum += u64::from(part);
+        }
+    }
+    sums
+}
+
+/// The same for samples of any size.
+fn wide_difference_sums(samples: &[i32]) -> [u64; 5] {
+    let mut current: Vec<i64> = samples.iter().map(|&s| s.into()).collect();
+    let mut sums = [0; 5];
+    for (order, sum) in sums.iter_mut().enumerate() {
+        *sum = current.iter().skip(4 - order).map(|d| d.unsigned_abs()).sum();
+        current = current.windows(2).map(|w| w[1] - w[0]).collect();
+    }
+    sums
+}
+
+/// The residual of a fixed predictor, or `None` if it is too large for FLAC.
+fn fixed_residual(samples: &[i32], bits: u32, order: usize) -> Option<Vec<i32>> {
+    if bits + (order as u32) < 32 {
+        return Some(differences(samples.to_vec(), order));
+    }
+    let residual = differences(samples.iter().map(|&s| i64::from(s)).collect(), order);
+    let fits = residual.iter().all(|r| r.unsigned_abs() < 1 << 31);
+    fits.then(|| residual.iter().map(|&r| r as i32).collect())
+}
+
+/// Takes the difference of neighbors `order` times.
+fn differences<T: Copy + Sub<Output = T>>(mut values: Vec<T>, order: usize) -> Vec<T> {
+    for _ in 0..order {
+        values = values.windows(2).map(|w| w[1] - w[0]).collect();
+    }
+    values
 }

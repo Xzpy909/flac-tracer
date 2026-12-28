@@ -33,15 +33,25 @@ impl Md5 {
     /// Adds samples the way FLAC defines it: interleaved, signed, little
     /// endian, each in as many whole bytes as the bit depth needs.
     pub(crate) fn update_samples(&mut self, channels: &[Vec<i32>], bits_per_sample: u32) {
-        let width = bits_per_sample.div_ceil(8) as usize;
+        match bits_per_sample.div_ceil(8) {
+            1 => self.update_with_width::<1>(channels),
+            2 => self.update_with_width::<2>(channels),
+            3 => self.update_with_width::<3>(channels),
+            _ => self.update_with_width::<4>(channels),
+        }
+    }
+
+    fn update_with_width<const WIDTH: usize>(&mut self, channels: &[Vec<i32>]) {
         let old = self.pending.len();
         let frames = channels.first().map_or(0, Vec::len);
-        let stride = width * channels.len();
+        let stride = WIDTH * channels.len();
         self.pending.resize(old + frames * stride, 0);
         for (c, samples) in channels.iter().enumerate() {
             let slots = self.pending[old..].chunks_exact_mut(stride);
             for (slot, s) in slots.zip(samples) {
-                slot[c * width..][..width].copy_from_slice(&s.to_le_bytes()[..width]);
+                if let Some(slot) = slot[c * WIDTH..].first_chunk_mut::<WIDTH>() {
+                    slot.copy_from_slice(&s.to_le_bytes()[..WIDTH]);
+                }
             }
         }
         self.length += (frames * stride) as u64;
@@ -77,27 +87,35 @@ fn compress(state: &mut [u32; 4], block: &[u8]) {
         *w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     }
     let [mut a, mut b, mut c, mut d] = *state;
-    macro_rules! round {
-        ($n:literal, $mix:expr, $index:expr) => {
-            for i in 0..4 {
-                for j in 0..4 {
-                    let at = 4 * i + j;
-                    let sum = a
-                        .wrapping_add(words[$index(at) % 16])
-                        .wrapping_add(SINES[16 * $n + at])
-                        .wrapping_add($mix(b, c, d));
-                    a = d;
-                    d = c;
-                    c = b;
-                    b = b.wrapping_add(sum.rotate_left(SHIFTS[$n][j]));
-                }
-            }
+    // The steps are written out, so that the compiler knows which word and
+    // which constant each one uses.
+    macro_rules! step {
+        ($mix:expr, $index:expr, $i:expr, $a:ident $b:ident $c:ident $d:ident) => {
+            let sum = $a.wrapping_add(SINES[$i]).wrapping_add(words[$index($i) % 16]);
+            let sum = $mix(sum, $b, $c, $d).rotate_left(SHIFTS[$i / 16][$i % 4]);
+            $a = $b.wrapping_add(sum);
         };
     }
-    round!(0, |b: u32, c: u32, d: u32| d ^ (b & (c ^ d)), |i: usize| i);
-    round!(1, |b: u32, c: u32, d: u32| (d & b).wrapping_add(!d & c), |i: usize| 5 * i + 1);
-    round!(2, |b: u32, c: u32, d: u32| b ^ c ^ d, |i: usize| 3 * i + 5);
-    round!(3, |b: u32, c: u32, d: u32| c ^ (b | !d), |i: usize| 7 * i);
+    macro_rules! round {
+        ($mix:expr, $index:expr, $($i:literal)*) => {
+            $(
+                step!($mix, $index, $i, a b c d);
+                step!($mix, $index, $i + 1, d a b c);
+                step!($mix, $index, $i + 2, c d a b);
+                step!($mix, $index, $i + 3, b c d a);
+            )*
+        };
+    }
+    // `mix` adds to `sum`. In the second round that goes in two parts, because
+    // the first one does not have to wait for the newest value, `b`.
+    let mix = |sum: u32, b: u32, c: u32, d: u32| sum.wrapping_add(d ^ (b & (c ^ d)));
+    round!(mix, |i: usize| i, 0 4 8 12);
+    let mix = |sum: u32, b: u32, c: u32, d: u32| sum.wrapping_add(!d & c).wrapping_add(d & b);
+    round!(mix, |i: usize| 5 * i + 1, 16 20 24 28);
+    let mix = |sum: u32, b: u32, c: u32, d: u32| sum.wrapping_add(c ^ d ^ b);
+    round!(mix, |i: usize| 3 * i + 5, 32 36 40 44);
+    let mix = |sum: u32, b: u32, c: u32, d: u32| sum.wrapping_add(c ^ (b | !d));
+    round!(mix, |i: usize| 7 * i, 48 52 56 60);
     for (s, v) in state.iter_mut().zip([a, b, c, d]) {
         *s = s.wrapping_add(v);
     }
