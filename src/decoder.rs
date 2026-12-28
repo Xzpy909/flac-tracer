@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::frame::{decode_frame, Frame, FrameHeader};
-use crate::metadata::{read_blocks, Metadata, StreamInfo};
+use crate::metadata::{parse_header, Metadata, StreamInfo};
 
 /// Decodes single frames, for programs that read a container by themselves.
 /// For FLAC and Ogg files, use [`FlacReader`](crate::FlacReader).
@@ -37,8 +37,8 @@ impl FrameDecoder {
     /// a FLAC file. The marker `fLaC` at the start may be missing, as it is in
     /// the `dfLa` box of MP4 after the version and flags.
     pub fn from_header(header: &[u8]) -> Result<Self> {
-        let blocks = read_blocks(&mut header.strip_prefix(b"fLaC").unwrap_or(header))?;
-        let info = blocks.info.ok_or(Error::Invalid("missing STREAMINFO"))?;
+        let blocks = parse_header(header)?;
+        let info = blocks.info.ok_or(Error::UnexpectedEnd)?;
         Ok(FrameDecoder { metadata: blocks.others, ..Self::new(info) })
     }
 
