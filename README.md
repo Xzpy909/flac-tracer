@@ -35,9 +35,9 @@ while let Some(frame) = reader.next_frame()? {
 - Tags, pictures, cue sheets and all other metadata.
 - The MD5 checksum in the file is compared with the decoded audio.
 - After damage, decoding continues with the next intact frame.
-- FLAC in Ogg, Matroska (MKV) and MP4 files is read the same way. `next_stream`
-  goes on to the next stream in files that hold several one after the other, as
-  internet radio does.
+- FLAC in Ogg, Matroska (MKV) and MP4 files is read the same way.
+- `next_stream` goes on to the next stream in files that hold several one after
+  the other, such as FLAC files that were joined end to end, or internet radio.
 - `FlacReader::new` reads from anything, also from a network connection.
   `new_seekable` is for files. Many MP4 files need it, because their index is at
   the end.
@@ -71,8 +71,6 @@ for the same output.
 - In Matroska and MP4, pictures that are not part of the FLAC track, and
   encrypted tracks. In Matroska also tracks that are compressed once more with
   zlib. Tags of the whole file are read if the FLAC track has none itself.
-- FLAC files joined end to end without a container. Only the first is decoded,
-  and nothing reports the rest.
 - Edit lists in MP4, which can hide some of the audio. All of it is decoded.
 - The encoder does not write seek tables by itself, and stores 32-bit stereo
   without combining the channels.
