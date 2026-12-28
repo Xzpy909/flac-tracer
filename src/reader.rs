@@ -138,13 +138,13 @@ impl<R: Read> FlacReader<R> {
 
     /// Goes to the next FLAC stream that comes after the current one in an Ogg
     /// or Matroska file, wherever decoding is right now. Internet radio starts
-    /// a new stream with each song, for example. The
-    /// properties, the metadata and the checksum are then those of the new
-    /// stream, and its first sample is number 0 again.
+    /// a new stream with each song, for example. The properties, the metadata
+    /// and the checksum are then those of the new stream, and its first sample
+    /// is number 0 again.
     ///
-    /// Returns `false` if there is none, which is always so in MP4 and
-    /// without a container.
-    /// Nothing is left to decode then.
+    /// Returns `false` if there is none. Nothing is left to decode then. In MP4
+    /// files and in FLAC files that were joined without a container, further
+    /// streams are not found so far.
     pub fn next_stream(&mut self) -> Result<bool> {
         self.state = State::Finished;
         self.pending = false;
