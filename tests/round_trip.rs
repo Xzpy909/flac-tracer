@@ -198,3 +198,22 @@ fn threads_do_not_change_the_output() {
         assert!(writer.finish().unwrap().into_inner() == expected, "{len} samples");
     }
 }
+
+#[test]
+fn settings_for_high_sample_rates() {
+    for options in PRESETS {
+        assert_eq!(options.for_sample_rate(48000), options);
+        let longer = options.for_sample_rate(96000);
+        assert_eq!(longer.block_size, 8192);
+        assert_eq!(longer.max_lpc_order, 2 * options.max_lpc_order);
+        // Never beyond the subset, but what is there already stays.
+        let limit = longer.for_sample_rate(96000).for_sample_rate(96000);
+        assert_eq!(limit.block_size, 16384);
+        assert!(limit.max_lpc_order <= 32);
+        let beyond = EncoderOptions { block_size: 65535, ..options };
+        assert_eq!(beyond.for_sample_rate(96000).block_size, 65535);
+
+        let format = AudioFormat { sample_rate: 96000, channels: 2, bits_per_sample: 24 };
+        check(format, longer, &music(2, 24, 20_000));
+    }
+}

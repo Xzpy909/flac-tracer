@@ -67,6 +67,27 @@ impl EncoderOptions {
         max_partition_order: 8,
         exhaustive: true,
     };
+
+    /// Makes the most of sample rates above 48 kHz, where the subset allows
+    /// more: the blocks and the predictors get twice as long. This makes files
+    /// smaller for little time. With lower rates nothing changes.
+    ///
+    /// ```
+    /// # use flac_tracer::EncoderOptions;
+    /// let options = EncoderOptions::SMALLEST.for_sample_rate(96000);
+    /// assert_eq!((options.block_size, options.max_lpc_order), (8192, 24));
+    /// ```
+    pub fn for_sample_rate(self, sample_rate: u32) -> Self {
+        if sample_rate <= 48000 {
+            return self;
+        }
+        EncoderOptions {
+            // Settings that are beyond these limits already stay as they are.
+            block_size: self.block_size.max(self.block_size.saturating_mul(2).min(16384)),
+            max_lpc_order: self.max_lpc_order.max(self.max_lpc_order.saturating_mul(2).min(32)),
+            ..self
+        }
+    }
 }
 
 impl Default for EncoderOptions {
