@@ -20,6 +20,7 @@ mod ogg;
 mod reader;
 mod rice;
 mod subframe;
+mod tags;
 mod writer;
 
 pub use decoder::FrameDecoder;

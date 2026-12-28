@@ -57,8 +57,9 @@ audio is the same with each of them.
 
 - Writing Ogg, Matroska or MP4 files, and choosing among several FLAC tracks that
   play at the same time in one. The first is used.
-- In Matroska and MP4, tags that are not part of the FLAC track, and encrypted
-  tracks. In Matroska also tracks that are compressed once more with zlib.
+- In Matroska and MP4, pictures that are not part of the FLAC track, and
+  encrypted tracks. In Matroska also tracks that are compressed once more with
+  zlib. Tags of the whole file are read if the FLAC track has none itself.
 - Edit lists in MP4, which can hide some of the audio. All of it is decoded.
 - The encoder does not write seek tables by itself, always uses blocks of one
   size, and stores 32-bit stereo without combining the channels.
