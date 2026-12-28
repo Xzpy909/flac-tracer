@@ -396,7 +396,7 @@ fn write_header(
 }
 
 /// Writes a number of up to 36 bits in the way UTF-8 stores characters.
-fn write_coded_number(out: &mut BitWriter, number: u64) {
+pub(crate) fn write_coded_number(out: &mut BitWriter, number: u64) {
     if number < 0x80 {
         return out.write(8, number);
     }

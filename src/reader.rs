@@ -60,6 +60,10 @@ enum Numbering {
     Samples,
     /// Frames, which all have this many samples except for the last one.
     Frames(u32),
+    /// Not known yet, because the first frame is damaged and the blocks may
+    /// have different sizes. Two intact frames in a row will tell. The number
+    /// is the largest block size.
+    Unknown(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +114,12 @@ impl<R: Read> FlacReader<R> {
             (None, None) => return Err(Error::NotFlac),
             (None, Some(info)) => {
                 let block_size = info.max_block_size.into();
-                (info, Numbering::Frames(block_size))
+                let numbering = if info.min_block_size == info.max_block_size {
+                    Numbering::Frames(block_size)
+                } else {
+                    Numbering::Unknown(block_size)
+                };
+                (info, numbering)
             }
             (Some((header, len)), info) => {
                 let numbering = detect_numbering(&mut input, info.as_ref(), &header, len)?;
@@ -208,6 +217,7 @@ impl<R: Read> FlacReader<R> {
             self.state = State::Finished;
             return Ok(false);
         };
+        self.numbering.settle(&mut self.input, &self.info, &header, len)?;
         self.input.skip(len);
         self.state = State::Synced;
         self.frame.first_sample = self.numbering.first_sample(&header);
@@ -303,6 +313,9 @@ impl<R: Read + Seek> FlacReader<R> {
         let limit = *high - middle;
         let info = Some(&self.info);
         let found = find_frame(&mut self.input, info, &mut self.frame, &mut self.wide, limit)?;
+        if let Some((header, len)) = &found {
+            self.numbering.settle(&mut self.input, &self.info, header, *len)?;
+        }
         match found {
             Some((header, _)) if self.numbering.first_sample(&header) <= sample => {
                 *low = self.input.position();
@@ -316,9 +329,36 @@ impl<R: Read + Seek> FlacReader<R> {
 impl Numbering {
     fn first_sample(self, header: &FrameHeader) -> u64 {
         match self {
+            // The header itself says so.
+            _ if header.variable => header.coded_number,
             Numbering::Samples => header.coded_number,
-            Numbering::Frames(len) => header.coded_number * u64::from(len),
+            Numbering::Frames(len) | Numbering::Unknown(len) => {
+                header.coded_number * u64::from(len)
+            }
         }
+    }
+
+    /// Finds out what the numbers mean if that is still unknown, given an
+    /// intact frame at the start of the input and its size.
+    fn settle<R: Read>(
+        &mut self,
+        input: &mut Input<R>,
+        info: &StreamInfo,
+        header: &FrameHeader,
+        len: usize,
+    ) -> Result<()> {
+        if !matches!(self, Numbering::Unknown(_)) || header.variable {
+            return Ok(());
+        }
+        let data = input.fill(len + MAX_HEADER_LEN)?;
+        if let Some(Ok(next)) = data.get(len..).map(|d| FrameHeader::parse(d, Some(info))) {
+            if next.coded_number == header.coded_number + 1 {
+                *self = Numbering::Frames(header.block_size);
+            } else if next.coded_number == header.coded_number + u64::from(header.block_size) {
+                *self = Numbering::Samples;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -520,5 +560,81 @@ impl<R: Read> Read for Input<R> {
         };
         self.position += len as u64;
         Ok(len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bits::BitWriter;
+    use crate::crc::{crc16, crc8};
+    use crate::writer::{encode, write_coded_number, AudioFormat, EncoderOptions};
+    use std::io::Cursor;
+
+    /// Joins blocks of these sizes to one stream. The headers are marked as
+    /// having different sizes if `flag` is set, and count samples or frames.
+    fn stream(sizes: &[u32], flag: bool, count_samples: bool) -> (Vec<i32>, Vec<u8>) {
+        let format = AudioFormat { sample_rate: 44100, channels: 1, bits_per_sample: 16 };
+        let (mut samples, mut file) = (Vec::new(), Vec::new());
+        for (i, &size) in sizes.iter().enumerate() {
+            let start = samples.len();
+            let end = start as i32 + size as i32;
+            samples.extend((start as i32..end).map(|n| n.wrapping_mul(7919) % 1000));
+            let options = EncoderOptions { block_size: size, ..EncoderOptions::FAST };
+            let single = encode(format, options, &samples[start..]).unwrap();
+            if i == 0 {
+                file.extend(&single[..42]);
+                // No checksum, and the true range of block sizes and length.
+                file[8..10].copy_from_slice(&(*sizes.iter().min().unwrap() as u16).to_be_bytes());
+                file[10..12].copy_from_slice(&(*sizes.iter().max().unwrap() as u16).to_be_bytes());
+                file[22..26].copy_from_slice(&sizes.iter().sum::<u32>().to_be_bytes());
+                file[26..42].fill(0);
+            }
+            // The sizes in use have a code of their own, so the header is four
+            // bytes, the number (here 0) and a checksum.
+            let number = if count_samples { start } else { i };
+            let mut coded = BitWriter::default();
+            write_coded_number(&mut coded, number as u64);
+            let mut frame = single[42..46].to_vec();
+            frame[1] |= u8::from(flag);
+            frame.extend(coded.bytes());
+            frame.push(crc8(&frame));
+            frame.extend(&single[48..single.len() - 2]);
+            frame.extend(crc16(&frame).to_be_bytes());
+            file.extend(frame);
+        }
+        (samples, file)
+    }
+
+    #[test]
+    fn positions_are_right_after_a_damaged_first_frame() {
+        let varied: Vec<u32> = [1152, 4096, 576, 2304].repeat(20);
+        // The last block is smaller, and wrongly counts as the smallest one.
+        let mut same = vec![4096; 40];
+        same.push(576);
+        for (sizes, flag, count_samples) in
+            [(&varied, true, true), (&varied, false, true), (&same, false, false)]
+        {
+            let (samples, mut file) = stream(sizes, flag, count_samples);
+            file[60] ^= 1;
+            let mut reader = FlacReader::new(Cursor::new(&file)).unwrap();
+            assert!(reader.next_frame().is_err());
+            let mut position = u64::from(sizes[0]);
+            while let Some(frame) = reader.next_frame().unwrap() {
+                assert_eq!(frame.first_sample(), position);
+                let start = position as usize;
+                position += frame.len() as u64;
+                assert!(frame.channels()[0] == samples[start..position as usize]);
+            }
+            assert_eq!(position, samples.len() as u64);
+
+            // Also without having decoded anything before.
+            for target in (5000..samples.len()).step_by(3001) {
+                let mut reader = FlacReader::new(Cursor::new(&file)).unwrap();
+                assert_eq!(reader.seek(target as u64).unwrap(), target as u64);
+                let frame = reader.next_frame().unwrap().unwrap();
+                assert!(frame.channels()[0] == samples[target..target + frame.len()]);
+            }
+        }
     }
 }
