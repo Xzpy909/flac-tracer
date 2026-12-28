@@ -2,6 +2,11 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- A `NOTICE` file names the copyright holder and the specifications that
+  flac-tracer was written from. The license is the same as before.
+
 ## 1.1.0
 
 - `edit_metadata` changes tags, pictures and other metadata of a file without

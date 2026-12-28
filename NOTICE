@@ -1,0 +1,21 @@
+flac-tracer
+Copyright (c) 2026 xzpy
+
+Licensed under either the MIT license (LICENSE-MIT) or the Apache License,
+Version 2.0 (LICENSE-APACHE), as you prefer.
+
+flac-tracer has no dependencies. It was written from these public
+specifications:
+
+- RFC 9639, Free Lossless Audio Codec (FLAC)
+- RFC 3533, The Ogg Encapsulation Format Version 0
+- RFC 9559, Matroska Media Container Format Specification
+- ISO/IEC 14496-12, ISO base media file format (MP4)
+- Encapsulation of FLAC in ISO Base Media File Format, by Xiph
+- RFC 1321, The MD5 Message-Digest Algorithm
+
+Some of the tests use these files, which are not part of flac-tracer:
+
+- FLAC test files, https://github.com/ietf-wg-cellar/flac-test-files
+- Examples of the FLAC specification,
+  https://github.com/ietf-wg-cellar/flac-specification

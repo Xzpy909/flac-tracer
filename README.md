@@ -113,3 +113,4 @@ cargo run --release --example reencode -- input.flac output.flac [fast|balanced|
 ## License
 
 Either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you prefer.
+[NOTICE](NOTICE) has the copyright line and the sources this project builds on.
