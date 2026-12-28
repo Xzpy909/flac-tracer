@@ -61,7 +61,13 @@ fn a_wrong_seek_table_does_no_harm() {
         if random.below(2) == 0 {
             points.sort_by_key(|p| p.sample);
         }
-        let metadata = [Metadata::SeekTable(points)];
+        // The encoder refuses a table that is not sorted, but not raw data.
+        let entry = |p: &SeekPoint| {
+            let numbers = [p.sample.to_be_bytes(), p.offset.to_be_bytes()].concat();
+            [&numbers[..], &p.samples.to_be_bytes()].concat()
+        };
+        let data = points.iter().flat_map(entry).collect();
+        let metadata = [Metadata::Other { block_type: 3, data }];
         let output = Cursor::new(Vec::new());
         let mut writer = FlacWriter::new(output, FORMAT, EncoderOptions::FAST, &metadata).unwrap();
         writer.write_interleaved(&samples[..100_000]).unwrap();

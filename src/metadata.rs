@@ -4,8 +4,8 @@ use std::io::{Read, Write};
 
 use crate::error::{Error, Result};
 
-const STREAM_INFO: u8 = 0;
-const PADDING: u8 = 1;
+pub(crate) const STREAM_INFO: u8 = 0;
+pub(crate) const PADDING: u8 = 1;
 const APPLICATION: u8 = 2;
 const SEEK_TABLE: u8 = 3;
 const VORBIS_COMMENT: u8 = 4;
@@ -15,7 +15,7 @@ const PICTURE: u8 = 6;
 const FORBIDDEN: u8 = 127;
 
 /// The largest body a block can have: its length is a 24-bit number.
-const MAX_BLOCK_LEN: usize = (1 << 24) - 1;
+pub(crate) const MAX_BLOCK_LEN: usize = (1 << 24) - 1;
 
 /// Properties of the whole stream.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -143,6 +143,41 @@ impl VorbisComment {
         self.comments.iter().filter_map(|c| c.split_once('='))
     }
 
+    /// Finds the tags among all metadata, and adds a block for them if there is
+    /// none.
+    pub fn find_or_add(metadata: &mut Vec<Metadata>) -> &mut VorbisComment {
+        let is_tags = |m: &Metadata| matches!(m, Metadata::VorbisComment(_));
+        let index = metadata.iter().position(is_tags).unwrap_or_else(|| {
+            let vendor = concat!("flac-tracer ", env!("CARGO_PKG_VERSION")).into();
+            metadata
+                .insert(0, Metadata::VorbisComment(VorbisComment { vendor, ..Self::default() }));
+            0
+        });
+        match &mut metadata[index] {
+            Metadata::VorbisComment(tags) => tags,
+            _ => unreachable!("found by its type"),
+        }
+    }
+
+    /// Gives a tag this value instead of all it had. The name may consist of
+    /// ASCII characters other than `=`.
+    pub fn set(&mut self, name: &str, value: &str) {
+        let index = self.comments.iter().position(|c| has_name(c, name));
+        self.remove(name);
+        let index = index.unwrap_or(self.comments.len());
+        self.comments.insert(index, format!("{name}={value}"));
+    }
+
+    /// Adds another value to a tag, for a second artist, for example.
+    pub fn add(&mut self, name: &str, value: &str) {
+        self.comments.push(format!("{name}={value}"));
+    }
+
+    /// Removes all values of a tag.
+    pub fn remove(&mut self, name: &str) {
+        self.comments.retain(|c| !has_name(c, name));
+    }
+
     /// The first value of a tag. Upper and lower case count as the same.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, value)| value)
@@ -152,6 +187,10 @@ impl VorbisComment {
     pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
         self.iter().filter(move |(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, value)| value)
     }
+}
+
+fn has_name(comment: &str, name: &str) -> bool {
+    comment.split_once('=').is_some_and(|(n, _)| n.eq_ignore_ascii_case(name))
 }
 
 /// A picture with its description.
@@ -220,7 +259,7 @@ impl Metadata {
         parsed.unwrap_or(Metadata::Other { block_type, data })
     }
 
-    fn to_block(&self) -> Result<(u8, Vec<u8>)> {
+    pub(crate) fn to_block(&self) -> Result<(u8, Vec<u8>)> {
         let mut out = Vec::new();
         let block_type = match self {
             Metadata::Padding(len) => {
@@ -473,30 +512,131 @@ pub(crate) struct Blocks {
 pub(crate) fn read_blocks(input: &mut impl Read) -> Result<Blocks> {
     let mut blocks = Blocks { info: None, others: Vec::new(), rest: Vec::new() };
     loop {
-        let mut header = [0; 4];
-        input.read_exact(&mut header).map_err(end_of_input)?;
-        let block_type = header[0] & 0x7F;
-        if block_type == FORBIDDEN {
-            // Audio already, although no block was marked as the last one.
-            blocks.rest = header.to_vec();
-            return Ok(blocks);
-        }
-        let len = u32::from_be_bytes([0, header[1], header[2], header[3]]);
-        // Grows with the data that is really there, not with the claimed size.
-        let mut data = Vec::new();
-        input.by_ref().take(len.into()).read_to_end(&mut data)?;
-        if data.len() < len as usize {
-            return Err(Error::UnexpectedEnd);
-        }
+        let Block { block_type, last, data } = match read_block(input)? {
+            Ok(block) => block,
+            Err(audio) => {
+                blocks.rest = audio.to_vec();
+                return Ok(blocks);
+            }
+        };
         if block_type != STREAM_INFO {
             blocks.others.push(Metadata::parse(block_type, data));
         } else if blocks.info.is_none() {
             blocks.info = Some(StreamInfo::parse(&data)?);
         }
-        if header[0] & 0x80 != 0 {
+        if last {
             return Ok(blocks);
         }
     }
+}
+
+/// A metadata block as it is in the file.
+pub(crate) struct Block {
+    pub(crate) block_type: u8,
+    pub(crate) last: bool,
+    pub(crate) data: Vec<u8>,
+}
+
+/// Reads one block. If there is audio already, although no block was marked as
+/// the last one, returns its first bytes as an error.
+pub(crate) fn read_block(input: &mut impl Read) -> Result<std::result::Result<Block, [u8; 4]>> {
+    let mut header = [0; 4];
+    input.read_exact(&mut header).map_err(end_of_input)?;
+    let block_type = header[0] & 0x7F;
+    if block_type == FORBIDDEN {
+        return Ok(Err(header));
+    }
+    let len = u32::from_be_bytes([0, header[1], header[2], header[3]]);
+    // Grows with the data that is really there, not with the claimed size.
+    let mut data = Vec::new();
+    input.by_ref().take(len.into()).read_to_end(&mut data)?;
+    if data.len() < len as usize {
+        return Err(Error::UnexpectedEnd);
+    }
+    Ok(Ok(Block { block_type, last: header[0] & 0x80 != 0, data }))
+}
+
+/// Checks that new metadata follows the rules of the format. What a file has
+/// already is accepted, so that other parts of it can be changed.
+pub(crate) fn check_blocks(blocks: &[Metadata], original: &[Metadata]) -> Result<()> {
+    const ONCE: [&str; 4] = [
+        "more than one block of tags",
+        "more than one seek table",
+        "two pictures of type 1",
+        "two pictures of type 2",
+    ];
+    let count = |blocks: &[Metadata]| {
+        let mut counts = [0; ONCE.len()];
+        for block in blocks {
+            match block {
+                Metadata::VorbisComment(_) => counts[0] += 1,
+                Metadata::SeekTable(_) => counts[1] += 1,
+                Metadata::Picture(p) if p.picture_type == 1 => counts[2] += 1,
+                Metadata::Picture(p) if p.picture_type == 2 => counts[3] += 1,
+                _ => {}
+            }
+        }
+        counts
+    };
+    for ((new, old), error) in count(blocks).into_iter().zip(count(original)).zip(ONCE) {
+        if new > old.max(1) {
+            return Err(Error::Unsupported(error));
+        }
+    }
+    for block in blocks.iter().filter(|m| !original.contains(m)) {
+        match block {
+            Metadata::VorbisComment(tags) => {
+                let is_old = |comment: &String| {
+                    let has = |m: &Metadata| matches!(m, Metadata::VorbisComment(old) if old.comments.contains(comment));
+                    original.iter().any(has)
+                };
+                let is_valid = |comment: &String| {
+                    let name = comment.split_once('=').map(|(name, _)| name);
+                    name.is_some_and(|n| n.bytes().all(|b| (0x20..0x7F).contains(&b)))
+                };
+                if !tags.comments.iter().all(|c| is_valid(c) || is_old(c)) {
+                    return Err(Error::Unsupported("name of a tag"));
+                }
+            }
+            Metadata::SeekTable(points) => {
+                // Placeholders have the largest number and may repeat.
+                let sorted = |p: &[SeekPoint]| {
+                    p[0].sample < p[1].sample || p[0].sample == u64::MAX && p[1].sample == u64::MAX
+                };
+                if !points.windows(2).all(sorted) {
+                    return Err(Error::Unsupported("seek table that is not sorted"));
+                }
+            }
+            Metadata::CueSheet(sheet) => check_cue_sheet(sheet)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_cue_sheet(sheet: &CueSheet) -> Result<()> {
+    let bad = |what| Err(Error::Unsupported(what));
+    let Some((lead_out, tracks)) = sheet.tracks.split_last() else {
+        return bad("cue sheet without a lead-out");
+    };
+    if lead_out.number != if sheet.is_cd { 170 } else { 255 } || !lead_out.indexes.is_empty() {
+        return bad("cue sheet whose last track is no lead-out");
+    }
+    let mut used = [false; 256];
+    used[0] = true;
+    for track in &sheet.tracks {
+        if std::mem::replace(&mut used[usize::from(track.number)], true) {
+            return bad("cue sheet with a track number of 0 or used twice");
+        }
+        let offsets = track.indexes.iter().map(|i| i.0).chain([track.offset]);
+        if sheet.is_cd && offsets.into_iter().any(|o| o % 588 != 0) {
+            return bad("cue sheet of a CD with offsets between its sectors");
+        }
+    }
+    if tracks.iter().any(|t| t.indexes.is_empty()) {
+        return bad("cue sheet with a track without an index");
+    }
+    Ok(())
 }
 
 /// Reads all metadata blocks from what a container stores for the decoder. The
@@ -526,6 +666,7 @@ pub(crate) fn write_blocks(
     info: &StreamInfo,
     blocks: &[Metadata],
 ) -> Result<()> {
+    check_blocks(blocks, &[])?;
     let blocks = blocks.iter().map(Metadata::to_block).collect::<Result<Vec<_>>>()?;
     output.write_all(b"fLaC")?;
     write_block(output, STREAM_INFO, blocks.is_empty(), &info.body())?;
@@ -535,7 +676,12 @@ pub(crate) fn write_blocks(
     Ok(())
 }
 
-fn write_block(output: &mut impl Write, block_type: u8, last: bool, body: &[u8]) -> Result<()> {
+pub(crate) fn write_block(
+    output: &mut impl Write,
+    block_type: u8,
+    last: bool,
+    body: &[u8],
+) -> Result<()> {
     let header = u32::from(last) << 31 | u32::from(block_type) << 24 | body.len() as u32;
     output.write_all(&header.to_be_bytes())?;
     output.write_all(body)?;

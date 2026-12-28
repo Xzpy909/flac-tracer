@@ -37,7 +37,7 @@ impl Tags {
     pub(crate) fn push(&mut self, name: &str, value: &str) {
         let name = name.trim_end_matches('\0').to_ascii_uppercase();
         let value = value.trim_end_matches('\0');
-        let allowed = name.bytes().all(|b| (0x20..0x7E).contains(&b) && b != b'=');
+        let allowed = name.bytes().all(|b| (0x20..0x7F).contains(&b) && b != b'=');
         if name.is_empty() || value.is_empty() || !allowed {
             return;
         }
