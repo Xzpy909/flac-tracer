@@ -7,11 +7,10 @@
 use std::collections::VecDeque;
 use std::io::{self, Read};
 
+use crate::container::RawInput;
 use crate::error::{Error, Result};
 use crate::metadata::{Blocks, Metadata, StreamInfo};
 
-/// How much is read from the input at once.
-const CHUNK: usize = 1 << 16;
 /// Size of a page header without the table of segments.
 const HEADER_LEN: usize = 27;
 /// The largest metadata block with its header.
@@ -59,11 +58,7 @@ struct Page {
 
 /// Reads one of the streams in an Ogg file.
 pub(crate) struct Ogg {
-    raw: Vec<u8>,
-    /// Start of the unused part of `raw`.
-    raw_start: usize,
-    /// Distance of that part from the start of the input.
-    raw_position: u64,
+    raw: RawInput,
 
     /// Which of the streams to read.
     serial: u32,
@@ -93,12 +88,9 @@ pub(crate) struct Ogg {
 }
 
 impl Ogg {
-    /// `raw` was read from the input already and starts at `position`.
-    pub(crate) fn new(raw: Vec<u8>, position: u64) -> Self {
+    pub(crate) fn new(raw: RawInput) -> Self {
         Ogg {
             raw,
-            raw_start: 0,
-            raw_position: position,
             serial: 0,
             expected: None,
             open: false,
@@ -114,18 +106,16 @@ impl Ogg {
         }
     }
 
-    /// How far the input was read.
-    pub(crate) fn input_position(&self) -> u64 {
-        self.raw_position + self.available().len() as u64
+    pub(crate) fn raw(&self) -> &RawInput {
+        &self.raw
     }
 
-    /// Distance of the page on which the audio starts from the input's start.
-    pub(crate) fn audio_page(&self) -> u64 {
+    /// The page on which the audio starts.
+    pub(crate) fn audio_start(&self) -> u64 {
         self.audio_page
     }
 
-    /// Distance of the current page from the input's start.
-    pub(crate) fn page_start(&self) -> u64 {
+    pub(crate) fn sync_point(&self) -> u64 {
         self.page_start
     }
 
@@ -149,7 +139,7 @@ impl Ogg {
     /// only if `skip` is set.
     fn find_stream(&mut self, input: &mut impl Read, skip: bool) -> Result<bool> {
         while let Some(page) = self.next_page(input)? {
-            let body = &self.available()[HEADER_LEN + page.segments..page.len];
+            let body = &self.raw.available()[HEADER_LEN + page.segments..page.len];
             if page.flags & FIRST != 0 && body.starts_with(b"\x7FFLAC") {
                 self.serial = page.serial;
                 self.expected = None;
@@ -163,7 +153,7 @@ impl Ogg {
             if page.flags & FIRST == 0 && !skip {
                 return Ok(false);
             }
-            self.skip_raw(page.len);
+            self.raw.skip(page.len as u64);
         }
         Ok(false)
     }
@@ -246,9 +236,7 @@ impl Ogg {
         position: u64,
         end: u64,
     ) -> io::Result<bool> {
-        self.raw.clear();
-        self.raw_start = 0;
-        self.raw_position = position;
+        self.raw.reset(position);
         self.expected = None;
         self.open = false;
         self.started = true;
@@ -260,7 +248,7 @@ impl Ogg {
                 break;
             }
             if page.serial != self.serial {
-                self.skip_raw(page.len);
+                self.raw.skip(page.len as u64);
             } else if self.take_page(&page) {
                 return Ok(true);
             }
@@ -277,7 +265,7 @@ impl Ogg {
                 self.ended = true;
             } else if page.flags & FIRST != 0 || page.serial != self.serial {
                 self.started |= page.flags & FIRST == 0;
-                self.skip_raw(page.len);
+                self.raw.skip(page.len as u64);
             } else {
                 self.started = true;
                 self.take_page(&page);
@@ -290,7 +278,7 @@ impl Ogg {
     /// Makes the page at the start of `raw` the current one. Returns whether
     /// there is anything on it that can be used.
     fn take_page(&mut self, page: &Page) -> bool {
-        let raw = &self.raw[self.raw_start..][..page.len];
+        let raw = &self.raw.available()[..page.len];
         let (segments, body) = raw[HEADER_LEN..].split_at(page.segments);
         let continued = page.flags & CONTINUED != 0;
         self.gap = self.expected.is_some_and(|n| n != page.sequence) || self.open && !continued;
@@ -325,32 +313,32 @@ impl Ogg {
         self.ended = page.flags & LAST != 0;
         self.page_start = page.start;
         let usable = !segments.is_empty();
-        self.skip_raw(page.len);
+        self.raw.skip(page.len as u64);
         usable
     }
 
     /// Finds the next intact page of any stream, without using it up.
     fn next_page(&mut self, input: &mut impl Read) -> io::Result<Option<Page>> {
-        while self.fill(input, HEADER_LEN)? {
-            let raw = self.available();
+        while self.raw.fill(input, HEADER_LEN)? {
+            let raw = self.raw.available();
             if !raw.starts_with(b"OggS\0") {
                 let next = raw[1..].windows(4).position(|w| w == b"OggS");
-                self.skip_raw(next.map_or(raw.len() - 3, |n| n + 1));
+                self.raw.skip(next.map_or(raw.len() - 3, |n| n + 1) as u64);
                 continue;
             }
             let segments = usize::from(raw[26]);
-            if self.fill(input, HEADER_LEN + segments)? {
-                let table = &self.available()[HEADER_LEN..][..segments];
+            if self.raw.fill(input, HEADER_LEN + segments)? {
+                let table = &self.raw.available()[HEADER_LEN..][..segments];
                 let len = table.iter().map(|&s| usize::from(s)).sum::<usize>();
                 let len = HEADER_LEN + segments + len;
-                if self.fill(input, len)? {
-                    let raw = &self.available()[..len];
+                if self.raw.fill(input, len)? {
+                    let raw = &self.raw.available()[..len];
                     let number = |at| u32::from_le_bytes([0, 1, 2, 3].map(|i: usize| raw[at + i]));
                     // The checksum counts as zero in its own computation.
                     let crc = crc32(crc32(crc32(0, &raw[..22]), &[0; 4]), &raw[26..]);
                     if crc == number(22) {
                         return Ok(Some(Page {
-                            start: self.raw_position,
+                            start: self.raw.position(),
                             flags: raw[5],
                             serial: number(14),
                             sequence: number(18),
@@ -360,92 +348,18 @@ impl Ogg {
                     }
                 }
             }
-            self.skip_raw(1);
+            self.raw.skip(1);
         }
         Ok(None)
-    }
-
-    fn available(&self) -> &[u8] {
-        &self.raw[self.raw_start..]
-    }
-
-    fn skip_raw(&mut self, len: usize) {
-        self.raw_start += len;
-        self.raw_position += len as u64;
-    }
-
-    /// Makes sure that `len` bytes are available. Returns false if the input
-    /// ends before that.
-    fn fill(&mut self, input: &mut impl Read, len: usize) -> io::Result<bool> {
-        if self.available().len() < len {
-            self.raw.drain(..self.raw_start);
-            self.raw_start = 0;
-        }
-        while self.available().len() < len {
-            let old = self.raw.len();
-            self.raw.resize(old + CHUNK, 0);
-            let result = input.read(&mut self.raw[old..]);
-            self.raw.truncate(old + *result.as_ref().unwrap_or(&0));
-            match result {
-                Ok(0) => return Ok(false),
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{decode_frame, Frame, FrameHeader};
-    use crate::metadata::VorbisComment;
+    use crate::container::testing::{check, noise, packets, title, MONO, STEREO};
     use crate::reader::FlacReader;
-    use crate::writer::{AudioFormat, EncoderOptions, FlacWriter};
     use std::io::Cursor;
-
-    const STEREO: AudioFormat =
-        AudioFormat { sample_rate: 44100, channels: 2, bits_per_sample: 16 };
-    /// A depth that frames can only take from STREAMINFO.
-    const MONO: AudioFormat = AudioFormat { sample_rate: 48000, channels: 1, bits_per_sample: 14 };
-
-    fn noise(len: usize, bits: u32) -> Vec<i32> {
-        let mut state = 1u32;
-        let mut next = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            state as i32 >> (32 - bits)
-        };
-        (0..len).map(|_| next()).collect()
-    }
-
-    /// The packets of a stream: a header, blocks of metadata, and frames.
-    fn packets(format: AudioFormat, samples: &[i32], title: &str) -> Vec<Vec<u8>> {
-        let comments = vec![format!("TITLE={title}")];
-        let tags = Metadata::VorbisComment(VorbisComment { vendor: String::new(), comments });
-        let options = EncoderOptions { block_size: 1024, ..EncoderOptions::FAST };
-        let metadata = [tags, Metadata::Padding(70_000)];
-        let output = Cursor::new(Vec::new());
-        let mut writer = FlacWriter::new(output, format, options, &metadata).unwrap();
-        writer.write_interleaved(samples).unwrap();
-        let file = writer.finish().unwrap().into_inner();
-
-        let mut packets = vec![[b"\x7FFLAC\x01\x00\x00\x02", &file[..42]].concat()];
-        let info = StreamInfo::parse(&file[8..]).unwrap();
-        let mut rest = &file[42..];
-        while !rest.is_empty() {
-            let len = if rest[0] == 0xFF {
-                let header = FrameHeader::parse(rest, Some(&info)).unwrap();
-                decode_frame(rest, &header, &mut Frame::default(), &mut Vec::new()).unwrap()
-            } else {
-                4 + u32::from_be_bytes([0, rest[1], rest[2], rest[3]]) as usize
-            };
-            packets.push(rest[..len].to_vec());
-            rest = &rest[len..];
-        }
-        packets
-    }
 
     /// Puts packets on pages of at most `segments` segments.
     fn pages(packets: &[Vec<u8>], serial: u32, segments: usize) -> Vec<Vec<u8>> {
@@ -484,32 +398,6 @@ mod tests {
             }
         }
         pages
-    }
-
-    fn title<R: Read>(reader: &FlacReader<R>) -> String {
-        let Metadata::VorbisComment(tags) = &reader.metadata()[0] else { panic!() };
-        tags.get("title").unwrap().into()
-    }
-
-    /// Decodes the current stream. Every frame has to be right. Returns the
-    /// numbers of samples and errors.
-    fn check<R: Read>(reader: &mut FlacReader<R>, samples: &[i32]) -> (usize, usize) {
-        let (mut len, mut errors, mut end) = (0, 0, 0);
-        loop {
-            match reader.next_frame() {
-                Ok(Some(frame)) => {
-                    assert!(frame.first_sample() >= end);
-                    end = frame.first_sample() + frame.len() as u64;
-                    let mut out = Vec::new();
-                    frame.append_interleaved(&mut out);
-                    let start = frame.first_sample() as usize * frame.channels().len();
-                    assert!(out == samples[start..start + out.len()]);
-                    len += out.len();
-                }
-                Ok(None) => return (len, errors),
-                Err(_) => errors += 1,
-            }
-        }
     }
 
     #[test]

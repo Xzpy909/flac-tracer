@@ -2,11 +2,11 @@
 
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
+use crate::container::Container;
 use crate::error::{Error, Result};
 use crate::frame::{decode_frame, Frame, FrameHeader, MAX_HEADER_LEN};
 use crate::md5::Md5;
 use crate::metadata::{read_blocks, Blocks, Metadata, StreamInfo};
-use crate::ogg::Ogg;
 
 /// How much is read from the input at once, at least.
 const CHUNK: usize = 1 << 16;
@@ -84,19 +84,18 @@ impl<R: Read> FlacReader<R> {
     /// metadata, such as recordings of a broadcast; the properties of the
     /// first frame are then reported as those of the stream.
     ///
-    /// In an Ogg file, this reads the first FLAC stream. Go on with
+    /// In an Ogg or Matroska file, this reads the first FLAC stream. Go on with
     /// [`next_stream`](Self::next_stream) if there may be more.
     pub fn new(input: R) -> Result<Self> {
         let mut input = Input::new(input);
         skip_id3v2(&mut input)?;
         let mut info = None;
         let mut metadata = Vec::new();
-        let marker = input.fill(4)?.first_chunk::<4>().copied();
-        if marker == Some(*b"OggS") {
-            let blocks = input.open_ogg()?;
+        let is_native = input.fill(4)?.starts_with(b"fLaC");
+        if let Some(blocks) = input.open_container()? {
             info = blocks.info;
             metadata = blocks.others;
-        } else if marker == Some(*b"fLaC") {
+        } else if is_native {
             input.skip(4);
             let blocks = read_blocks(&mut input)?;
             input.put_back(&blocks.rest);
@@ -123,18 +122,19 @@ impl<R: Read> FlacReader<R> {
         })
     }
 
-    /// Goes to the next FLAC stream in an Ogg file, wherever the current one
-    /// is. Internet radio starts a new stream with each song, for example. The
+    /// Goes to the next FLAC stream that comes after the current one in an Ogg
+    /// or Matroska file, wherever decoding is right now. Internet radio starts
+    /// a new stream with each song, for example. The
     /// properties, the metadata and the checksum are then those of the new
     /// stream, and its first sample is number 0 again.
     ///
-    /// Returns `false` if there is none, which is always so outside of Ogg.
+    /// Returns `false` if there is none, which is always so without a container.
     /// Nothing is left to decode then.
     pub fn next_stream(&mut self) -> Result<bool> {
         self.state = State::Finished;
         self.pending = false;
         self.md5 = None;
-        let Some(blocks) = self.input.next_ogg_stream()? else { return Ok(false) };
+        let Some(blocks) = self.input.next_stream()? else { return Ok(false) };
         self.audio_start = self.input.position();
         (self.info, self.numbering) =
             begin(&mut self.input, blocks.info, &mut self.frame, &mut self.wide)?;
@@ -256,8 +256,9 @@ impl<R: Read + Seek> FlacReader<R> {
         self.md5 = None;
         self.pending = false;
         // The target is in or after the frame at `low`, and before `high`.
-        // In Ogg, these are positions of pages.
-        let mut low = self.input.ogg.as_ref().map_or(self.audio_start, Ogg::audio_page);
+        // In a container, these are positions in the whole file.
+        let mut low =
+            self.input.container.as_ref().map_or(self.audio_start, Container::audio_start);
         let mut high = self.input.end()?.max(low);
         for offset in self.seek_table_hints(sample).into_iter().flatten() {
             // Only a hint: what is really there decides.
@@ -294,8 +295,8 @@ impl<R: Read + Seek> FlacReader<R> {
 
     /// Offsets of the seek points around a sample.
     fn seek_table_hints(&self, sample: u64) -> [Option<u64>; 2] {
-        // The offsets do not count what Ogg adds.
-        if self.input.ogg.is_some() {
+        // The offsets do not count what a container adds.
+        if self.input.container.is_some() {
             return [None; 2];
         }
         for block in &self.metadata {
@@ -314,7 +315,7 @@ impl<R: Read + Seek> FlacReader<R> {
             *high = middle;
             return Ok(());
         }
-        let page = self.input.ogg.as_ref().map(Ogg::page_start);
+        let start = self.input.container.as_ref().map(Container::sync_point);
         let limit = *high - middle;
         let info = Some(&self.info);
         let found = find_frame(&mut self.input, info, &mut self.frame, &mut self.wide, limit)?;
@@ -323,7 +324,7 @@ impl<R: Read + Seek> FlacReader<R> {
         }
         match found {
             Some((header, _)) if self.numbering.first_sample(&header) <= sample => {
-                *low = page.unwrap_or(self.input.position());
+                *low = start.unwrap_or(self.input.position());
             }
             _ => *high = middle,
         }
@@ -493,14 +494,14 @@ struct Input<R> {
     position: u64,
     /// Where the input was at the beginning, once that was needed.
     origin: Option<u64>,
-    /// Takes the stream out of an Ogg file. The buffer then holds no more of
-    /// Ogg, and `position` counts only what went through the buffer.
-    ogg: Option<Ogg>,
+    /// Takes the stream out of its container, if it has one. The buffer then
+    /// holds only FLAC, and `position` counts what went through the buffer.
+    container: Option<Container>,
 }
 
 impl<R: Read> Input<R> {
     fn new(inner: R) -> Self {
-        Input { inner, buffer: Vec::new(), start: 0, position: 0, origin: None, ogg: None }
+        Input { inner, buffer: Vec::new(), start: 0, position: 0, origin: None, container: None }
     }
 
     fn position(&self) -> u64 {
@@ -521,8 +522,8 @@ impl<R: Read> Input<R> {
         while self.available().len() < len {
             let old = self.buffer.len();
             self.buffer.resize(old + CHUNK, 0);
-            let result = match &mut self.ogg {
-                Some(ogg) => ogg.read(&mut self.inner, &mut self.buffer[old..]),
+            let result = match &mut self.container {
+                Some(container) => container.read(&mut self.inner, &mut self.buffer[old..]),
                 None => self.inner.read(&mut self.buffer[old..]),
             };
             self.buffer.truncate(old + *result.as_ref().unwrap_or(&0));
@@ -536,18 +537,20 @@ impl<R: Read> Input<R> {
         Ok(self.available())
     }
 
-    /// Reads what is left as an Ogg file, up to the start of the audio.
-    fn open_ogg(&mut self) -> Result<Blocks> {
-        let mut ogg = Ogg::new(self.available().to_vec(), self.position);
+    /// If the input is a container, reads it up to the start of the audio.
+    fn open_container(&mut self) -> Result<Option<Blocks>> {
+        let Some(mut container) = Container::detect(self.available(), self.position) else {
+            return Ok(None);
+        };
         self.clear_buffer();
-        let blocks = ogg.open(&mut self.inner)?;
-        self.ogg = Some(ogg);
-        Ok(blocks)
+        let blocks = container.open(&mut self.inner)?;
+        self.container = Some(container);
+        Ok(Some(blocks))
     }
 
-    fn next_ogg_stream(&mut self) -> Result<Option<Blocks>> {
-        let Some(ogg) = &mut self.ogg else { return Ok(None) };
-        let blocks = ogg.open_next(&mut self.inner)?;
+    fn next_stream(&mut self) -> Result<Option<Blocks>> {
+        let Some(container) = &mut self.container else { return Ok(None) };
+        let blocks = container.open_next(&mut self.inner)?;
         self.clear_buffer();
         Ok(blocks)
     }
@@ -595,24 +598,25 @@ impl<R: Read> Input<R> {
 }
 
 impl<R: Read + Seek> Input<R> {
-    /// Distance of the input's end from where it was at the beginning.
+    /// Distance of the stream's end from where it was at the beginning.
     fn end(&mut self) -> Result<u64> {
         let origin = self.origin()?;
         let end = self.inner.seek(SeekFrom::End(0))?;
         // The buffer no longer continues where the input is.
         self.clear_buffer();
-        Ok(end.saturating_sub(origin))
+        let end = end.saturating_sub(origin);
+        Ok(self.container.as_ref().and_then(Container::end).map_or(end, |e| e.min(end)))
     }
 
-    /// Moves to a position in the file. In Ogg, moves on to the next page from
-    /// which reading can start, and returns false if none starts before `end`.
+    /// Moves to a position in the file. In a container, moves on to the next
+    /// place where reading can start, and returns false if none starts before `end`.
     fn seek_to(&mut self, position: u64, end: u64) -> Result<bool> {
         let origin = self.origin()?;
         self.inner.seek(SeekFrom::Start(origin + position))?;
         self.clear_buffer();
         self.position = position;
-        match &mut self.ogg {
-            Some(ogg) => Ok(ogg.sync(&mut self.inner, position, end)?),
+        match &mut self.container {
+            Some(container) => Ok(container.sync(&mut self.inner, position, end)?),
             None => Ok(true),
         }
     }
@@ -621,8 +625,8 @@ impl<R: Read + Seek> Input<R> {
         if let Some(origin) = self.origin {
             return Ok(origin);
         }
-        let used = match &self.ogg {
-            Some(ogg) => ogg.input_position(),
+        let used = match &self.container {
+            Some(container) => container.input_position(),
             None => self.position + self.available().len() as u64,
         };
         let origin = self.inner.stream_position()?.saturating_sub(used);

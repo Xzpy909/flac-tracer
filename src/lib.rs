@@ -6,11 +6,13 @@
 //! integers in the lowest bits of an `i32`.
 
 mod bits;
+mod container;
 mod crc;
 mod decoder;
 mod error;
 mod frame;
 mod lpc;
+mod matroska;
 mod md5;
 mod metadata;
 mod ogg;

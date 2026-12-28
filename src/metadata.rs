@@ -499,6 +499,27 @@ pub(crate) fn read_blocks(input: &mut impl Read) -> Result<Blocks> {
     }
 }
 
+/// Reads all metadata blocks from what a container stores for the decoder. The
+/// marker may be missing, and the mark of the last block does not matter.
+pub(crate) fn parse_header(data: &[u8]) -> Result<Blocks> {
+    let mut f = Fields(data.strip_prefix(b"fLaC").unwrap_or(data));
+    let mut blocks = Blocks { info: None, others: Vec::new(), rest: Vec::new() };
+    while !f.0.is_empty() {
+        let block_type = f.u8()? & 0x7F;
+        let len = f.u24()?;
+        let body = f.bytes(len as usize)?;
+        if block_type != STREAM_INFO {
+            blocks.others.push(Metadata::parse(block_type, body.to_vec()));
+        } else if blocks.info.is_none() {
+            blocks.info = Some(StreamInfo::parse(body)?);
+        }
+    }
+    match blocks.info {
+        Some(_) => Ok(blocks),
+        None => Err(Error::Invalid("missing STREAMINFO")),
+    }
+}
+
 /// Writes the marker and all blocks.
 pub(crate) fn write_blocks(
     output: &mut impl Write,
