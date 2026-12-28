@@ -44,7 +44,7 @@ impl StreamInfo {
     /// Size of the block's body in bytes.
     const LEN: usize = 34;
 
-    fn parse(data: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(data: &[u8]) -> Result<Self> {
         let mut f = Fields(data);
         let min_block_size = f.u16()?;
         let max_block_size = f.u16()?;
@@ -206,7 +206,7 @@ pub struct CueTrack {
 }
 
 impl Metadata {
-    fn parse(block_type: u8, data: Vec<u8>) -> Self {
+    pub(crate) fn parse(block_type: u8, data: Vec<u8>) -> Self {
         let parsed = match block_type {
             PADDING => Ok(Metadata::Padding(data.len() as u32)),
             APPLICATION => parse_application(&data),

@@ -28,6 +28,11 @@ while let Some(frame) = reader.next_frame()? {
 - Tags, pictures, cue sheets and all other metadata.
 - The MD5 checksum in the file is compared with the decoded audio.
 - After damage, decoding continues with the next intact frame.
+- FLAC in Ogg files is read the same way. `next_stream` goes on to the next
+  stream in files that hold several, as internet radio does.
+
+`FrameDecoder` decodes single frames, for programs that read another kind of
+container by themselves.
 
 ## Encoding
 
@@ -46,7 +51,9 @@ audio is the same with each of them.
 
 ## Not supported
 
-- FLAC inside Ogg, Matroska or MP4 containers.
+- FLAC inside Matroska or MP4 containers.
+- Writing Ogg files, and choosing among several FLAC streams that play at the
+  same time in one. The first is used.
 - The encoder does not write seek tables by itself, always uses blocks of one
   size, and stores 32-bit stereo without combining the channels.
 
