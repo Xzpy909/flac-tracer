@@ -13,7 +13,7 @@ dependencies and no unsafe code. It needs Rust 1.85 or newer:
 
 ```toml
 [dependencies]
-flac-tracer = "1"
+flac-tracer = "1.1"
 ```
 
 [CHANGELOG.md](CHANGELOG.md) lists what changes between versions.

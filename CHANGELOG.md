@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 1.1.0
 
 - `edit_metadata` changes tags, pictures and other metadata of a file without
   encoding the audio again. `replace_metadata` and `copy_with_metadata` do the
