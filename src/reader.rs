@@ -7,6 +7,7 @@ use crate::error::{Error, Result};
 use crate::frame::{decode_frame, Frame, FrameHeader, MAX_HEADER_LEN};
 use crate::md5::Md5;
 use crate::metadata::{read_blocks, Blocks, Metadata, Range, StreamInfo};
+use crate::speakers::Speaker;
 
 /// How much is read from the input at once, at least.
 const CHUNK: usize = 1 << 16;
@@ -290,6 +291,12 @@ impl<R: Read> FlacReader<R> {
         &self.metadata
     }
 
+    /// Which speaker each channel is for, `None` for channels without one. In
+    /// stereo, these are front left and front right.
+    pub fn speakers(&self) -> Vec<Option<Speaker>> {
+        Speaker::of_channels(self.info.channels, &self.metadata)
+    }
+
     /// Decodes the next frame. Returns `None` at the end of the stream.
     /// Another one may follow, which only [`next_stream`](Self::next_stream) tells.
     ///
@@ -374,7 +381,13 @@ impl<R: Read> FlacReader<R> {
         // An ID3v1 tag takes up exactly the last 128 bytes.
         let at_end = rest.is_empty() || rest.len() == 128 && rest.starts_with(b"TAG");
         let is_frame = FrameHeader::parse(rest, Some(&self.info)).is_ok();
-        let at_end = at_end || self.input.at_next_file();
+        // Tags of a kind that does not belong into FLAC. If the length is known,
+        // they need not be recognized.
+        let is_tag = [&b"APETAGEX"[..], b"ID3\x02", b"ID3\x03", b"ID3\x04"]
+            .iter()
+            .any(|start| rest.starts_with(start));
+        let at_end =
+            at_end || is_tag && self.info.total_samples.is_none() || self.input.at_next_file();
         if at_end || complete && self.info.total_samples.is_some() && !is_frame {
             self.state = State::Finished;
             if complete {
@@ -889,7 +902,9 @@ impl<R: Read> Input<R> {
                 Ok((len, header)) => return Ok((header, len)),
                 // The buffer may just hold too little of the input.
                 Err(Error::UnexpectedEnd) if (wanted..MAX_FRAME_LEN).contains(&data.len()) => {
-                    wanted = data.len() + (data.len() / 2).max(4096);
+                    // Not much more, because a live stream may take long to
+                    // deliver it. The frame could be complete already then.
+                    wanted = data.len() + data.len() / 8 + 1;
                 }
                 Err(e) => return Err(e),
             }

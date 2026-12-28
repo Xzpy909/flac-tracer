@@ -1,6 +1,7 @@
 //! Decodes a FLAC file to raw interleaved samples, little endian and signed,
 //! each in as many whole bytes as its bit depth needs. Without an output file
-//! it only checks the FLAC file and reports the speed.
+//! it only checks the FLAC file and reports the speed. If the file holds several
+//! streams, they are decoded one after the other.
 //!
 //! `cargo run --release --example decode -- input.flac [output.raw]`
 
@@ -20,10 +21,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut interleaved = Vec::new();
     let mut seconds = 0.0;
     let mut errors = 0;
+    let mut checksums = Vec::new();
     loop {
         let frame = match reader.next_frame() {
             Ok(Some(frame)) => frame,
-            Ok(None) => break,
+            Ok(None) => {
+                checksums.push(match reader.md5_matches() {
+                    Some(true) => "matches",
+                    Some(false) => "DOES NOT MATCH",
+                    None => "not available",
+                });
+                if reader.next_stream()? {
+                    continue;
+                }
+                break;
+            }
             Err(Error::Io(e)) => return Err(e.into()),
             Err(e) => {
                 eprintln!("{e}");
@@ -44,12 +56,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(mut output) = output {
         output.flush()?;
     }
-    let checksum = match reader.md5_matches() {
-        Some(true) => "matches",
-        Some(false) => "DOES NOT MATCH",
-        None => "not available",
-    };
+    let checksums = checksums.join(", ");
     let speed = seconds / start.elapsed().as_secs_f64();
-    println!("{seconds:.2} s of audio, {errors} errors, checksum {checksum}, {speed:.0}x");
+    println!("{seconds:.2} s of audio, {errors} errors, checksum {checksums}, {speed:.0}x");
     Ok(())
 }

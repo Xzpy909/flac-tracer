@@ -176,6 +176,8 @@ pub struct FlacWriter<W> {
     splitter: Option<Splitter>,
     md5: Md5,
     seek_points: SeekPoints,
+    /// The length that is in the header already.
+    announced: Option<u64>,
 }
 
 /// Remembers where frames are, for a seek table.
@@ -229,10 +231,34 @@ impl<W: Write> FlacWriter<W> {
     /// of [`Metadata::Padding`] with 8192 bytes or so leaves room to change tags
     /// later with [`edit_metadata`](crate::edit_metadata).
     pub fn new(
+        output: W,
+        format: AudioFormat,
+        options: EncoderOptions,
+        metadata: &[Metadata],
+    ) -> Result<Self> {
+        Self::start(output, format, options, metadata, None)
+    }
+
+    /// Does the same as [`new`](Self::new), but writes the length of the audio
+    /// right away, for an output that cannot seek. `samples` counts those of one
+    /// channel. [`finish_without_seeking`](Self::finish_without_seeking) then
+    /// fails if there were more or fewer.
+    pub fn with_length(
+        output: W,
+        format: AudioFormat,
+        options: EncoderOptions,
+        metadata: &[Metadata],
+        samples: u64,
+    ) -> Result<Self> {
+        Self::start(output, format, options, metadata, Some(samples))
+    }
+
+    fn start(
         mut output: W,
         format: AudioFormat,
         options: EncoderOptions,
         metadata: &[Metadata],
+        announced: Option<u64>,
     ) -> Result<Self> {
         let AudioFormat { sample_rate, channels, bits_per_sample } = format;
         if !(1..1 << 20).contains(&sample_rate) {
@@ -261,6 +287,7 @@ impl<W: Write> FlacWriter<W> {
             sample_rate,
             channels,
             bits_per_sample,
+            total_samples: announced,
             ..Default::default()
         };
         let seek_points =
@@ -301,6 +328,7 @@ impl<W: Write> FlacWriter<W> {
             md5: Md5::new(),
             header_len: header.len() as u64,
             seek_points,
+            announced,
         })
     }
 
@@ -364,10 +392,14 @@ impl<W: Write> FlacWriter<W> {
     }
 
     /// Writes what is left, for an output that cannot seek. The length of the
-    /// audio and its checksum are then missing from the stream. Use
+    /// audio and its checksum are then missing from the stream, unless the
+    /// length was given to [`with_length`](Self::with_length). Use
     /// [`finish`](Self::finish) wherever possible.
     pub fn finish_without_seeking(mut self) -> Result<W> {
         self.write_last_block()?;
+        if self.announced.is_some_and(|n| n != self.samples) {
+            return Err(Error::Unsupported("audio that is not as long as announced"));
+        }
         Ok(self.output)
     }
 
@@ -652,16 +684,24 @@ fn choose_subframes(
 ) -> (ChannelMode, Vec<Subframe>) {
     let bits = info.bits_per_sample;
     let mut channels: Vec<Cow<[i32]>> = block.iter().map(|c| c.as_ref().into()).collect();
-    // The difference of two 32-bit channels would need 33 bits. Such audio is
-    // rare, so it goes without.
     let mut modes = vec![(ChannelMode::Independent, (0..channels.len()).collect::<Vec<_>>())];
-    if let ([left, right], true) = (block, bits < 32) {
+    if let [left, right] = block {
         let pairs = || left.as_ref().iter().zip(right.as_ref());
-        channels.push(pairs().map(|(l, r)| (l + r) >> 1).collect());
-        channels.push(pairs().map(|(l, r)| l - r).collect());
-        modes.push((ChannelMode::LeftSide, vec![0, 3]));
-        modes.push((ChannelMode::SideRight, vec![3, 1]));
-        modes.push((ChannelMode::MidSide, vec![2, 3]));
+        let side: Option<Vec<i32>> = if bits < 32 {
+            Some(pairs().map(|(l, r)| l - r).collect())
+        } else {
+            // This can take 33 bits. Then the channels have so little in common
+            // that it would not help.
+            pairs().map(|(l, r)| l.checked_sub(*r)).collect()
+        };
+        if let Some(side) = side {
+            let middle = pairs().map(|(l, r)| ((i64::from(*l) + i64::from(*r)) >> 1) as i32);
+            channels.push(middle.collect());
+            channels.push(side.into());
+            modes.push((ChannelMode::LeftSide, vec![0, 3]));
+            modes.push((ChannelMode::SideRight, vec![3, 1]));
+            modes.push((ChannelMode::MidSide, vec![2, 3]));
+        }
     }
     let stereo = modes.len() > 1;
     let bits = |i: usize| if stereo && i == 3 { bits + 1 } else { bits };

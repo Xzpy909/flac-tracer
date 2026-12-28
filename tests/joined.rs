@@ -3,7 +3,8 @@
 mod common;
 
 use common::music;
-use flac_tracer::{encode, AudioFormat, EncoderOptions, Error, FlacReader};
+use flac_tracer::{encode, AudioFormat, EncoderOptions, Error, FlacReader, FrameDecoder};
+use std::cell::Cell;
 use std::io::{Cursor, Read, Seek};
 
 const STEREO: AudioFormat = AudioFormat { sample_rate: 44100, channels: 2, bits_per_sample: 16 };
@@ -151,6 +152,66 @@ fn damage_at_the_seam() {
         let mut reader = FlacReader::new(&file[..seam + len]).unwrap();
         assert!(decode(&mut reader).1.is_empty());
         assert!(reader.next_stream().is_err());
+        assert!(!reader.next_stream().unwrap());
+    }
+}
+
+/// Hands out a few bytes at a time, as a network does, and counts them.
+struct Slow<'a> {
+    data: &'a [u8],
+    step: usize,
+    used: &'a Cell<usize>,
+}
+
+impl Read for Slow<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let len = self.step.min(out.len()).min(self.data.len());
+        let (now, later) = self.data.split_at(len);
+        out[..len].copy_from_slice(now);
+        self.data = later;
+        self.used.set(self.used.get() + len);
+        Ok(len)
+    }
+}
+
+#[test]
+fn live_streams_are_decoded_without_delay() {
+    let silence = vec![0; 2 * 4096 * 50];
+    let music = music(2, 16, 4096 * 20);
+    for samples in [silence, music] {
+        let file = encode(STEREO, EncoderOptions::BALANCED, &samples).unwrap();
+        // The sizes of the frames, from decoding only parts of the file.
+        for step in [1, 100, 1400] {
+            let used = Cell::new(0);
+            let mut reader = FlacReader::new(Slow { data: &file, step, used: &used }).unwrap();
+            let average = (file.len() - 42) / (samples.len() / 8192);
+            let largest = reader.stream_info().max_frame_size as usize;
+            assert!(largest < 2 * average + 10);
+            let mut end = 42;
+            let mut decoder = FrameDecoder::from_header(&file[..42]).unwrap();
+            while reader.next_frame().unwrap().is_some() {
+                // The shortest part that is a whole frame.
+                let complete = |len: &usize| decoder.decode(&file[end..][..*len]).is_ok();
+                let least = reader.stream_info().min_frame_size as usize;
+                end += (least..=largest).find(complete).unwrap();
+                assert!(used.get() <= end + largest / 8 + 1 + step, "{} {end}", used.get());
+            }
+            assert_eq!(end, file.len());
+        }
+    }
+}
+
+#[test]
+fn foreign_tags_at_the_end() {
+    let mut part = part(STEREO, 20_000);
+    part.file[21] &= 0xF0;
+    part.file[22..26].fill(0);
+    for tag in [&b"APETAGEX\xD0\x07\0\0"[..], b"ID3\x04\0\0\0\0\x01\0"] {
+        let file = [&part.file[..], tag, &[0; 300]].concat();
+        let mut reader = FlacReader::new(&file[..]).unwrap();
+        let (samples, errors) = decode(&mut reader);
+        assert!(errors.is_empty() && samples == part.samples);
+        assert_eq!(reader.md5_matches(), Some(true));
         assert!(!reader.next_stream().unwrap());
     }
 }

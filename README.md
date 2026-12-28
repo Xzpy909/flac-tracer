@@ -33,6 +33,7 @@ while let Some(frame) = reader.next_frame()? {
 - All bit depths from 4 to 32, one to eight channels, every sample rate.
 - Seeking to an exact sample, with or without a seek table.
 - Tags, pictures, cue sheets and all other metadata.
+- `speakers` tells which channel is left, right, center and so on.
 - The MD5 checksum in the file is compared with the decoded audio.
 - After damage, decoding continues with the next intact frame.
 - FLAC in Ogg, Matroska (MKV) and MP4 files is read the same way, with tags and
@@ -93,7 +94,6 @@ This works for FLAC files, not for Ogg, Matroska and MP4.
 - MP4 files that play several parts of a track in an order of their own. All of
   the audio is decoded then. A single part, as cutting without encoding leaves it,
   is respected.
-- The encoder stores 32-bit stereo without combining the channels.
 
 ## Testing
 
