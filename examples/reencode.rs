@@ -1,4 +1,5 @@
-//! Decodes a FLAC file and encodes it again, keeping its metadata.
+//! Decodes a FLAC file and encodes it again, keeping its metadata. Adds a new
+//! seek table, and room for later changes.
 //!
 //! `cargo run --release --example reencode -- input.flac output.flac [fast|balanced|smallest|extreme] [threads]`
 
@@ -37,8 +38,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Frames get new positions, which makes an old seek table wrong.
     let mut metadata = reader.metadata().to_vec();
     metadata.retain(|m| !matches!(m, Metadata::SeekTable(_)));
+    if !metadata.iter().any(|m| matches!(m, Metadata::Padding(_))) {
+        metadata.push(Metadata::Padding(8192));
+    }
 
-    let options = options.for_sample_rate(format.sample_rate);
+    let mut options = options.for_sample_rate(format.sample_rate);
+    // One for every ten seconds.
+    let seconds = info.total_samples.map_or(3600, |n| n / u64::from(format.sample_rate.max(1)));
+    options.seek_points = (seconds / 10 + 1).min(10_000) as u32;
     let writer = FlacWriter::new(File::create_new(output)?, format, options, &metadata)?;
     let mut writer = writer.with_threads(threads);
     let mut samples = 0;

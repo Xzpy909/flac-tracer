@@ -64,6 +64,26 @@ is the same with each of them. With `for_sample_rate`, as in
 get smaller still. `with_threads` makes the writer use several processor cores
 for the same output.
 
+The encoder writes a seek table if `EncoderOptions::seek_points` says how many
+entries it should have. Metadata that breaks the rules of the format is refused.
+
+## Changing tags
+
+```rust
+use flac_tracer::{edit_metadata, VorbisComment};
+
+edit_metadata("whiplash.flac", |metadata| {
+    let tags = VorbisComment::find_or_add(metadata);
+    tags.set("TITLE", "Whiplash");
+    tags.set("ARTIST", "Moonforge");
+})?;
+```
+
+The audio is not encoded again. If the file has some padding, only its start is
+written. Pictures and all other metadata can be changed the same way.
+`replace_metadata` and `copy_with_metadata` do it for data that is not in a file.
+This works for FLAC files, not for Ogg, Matroska and MP4.
+
 ## Not supported
 
 - Writing Ogg, Matroska or MP4 files, and choosing among several FLAC tracks that
@@ -72,8 +92,7 @@ for the same output.
   encrypted tracks. In Matroska also tracks that are compressed once more with
   zlib. Tags of the whole file are read if the FLAC track has none itself.
 - Edit lists in MP4, which can hide some of the audio. All of it is decoded.
-- The encoder does not write seek tables by itself, and stores 32-bit stereo
-  without combining the channels.
+- The encoder stores 32-bit stereo without combining the channels.
 
 ## Testing
 

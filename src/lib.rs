@@ -3,12 +3,14 @@
 //!
 //! [`FlacReader`] decodes files, [`FrameDecoder`] single frames that come from
 //! somewhere else. [`FlacWriter`] and [`encode`] encode. Samples are signed
-//! integers in the lowest bits of an `i32`.
+//! integers in the lowest bits of an `i32`. [`edit_metadata`] changes tags and
+//! pictures of a file without encoding it again.
 
 mod bits;
 mod container;
 mod crc;
 mod decoder;
+mod edit;
 mod error;
 mod frame;
 mod lpc;
@@ -24,6 +26,7 @@ mod tags;
 mod writer;
 
 pub use decoder::FrameDecoder;
+pub use edit::{copy_with_metadata, edit_metadata, replace_metadata};
 pub use error::{Error, Result};
 pub use frame::Frame;
 pub use metadata::{CueSheet, CueTrack, Metadata, Picture, SeekPoint, StreamInfo, VorbisComment};

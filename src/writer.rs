@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::frame::{ChannelMode, BIT_DEPTHS, SAMPLE_RATES};
 use crate::lpc::{tukey_window, MAX_ORDER};
 use crate::md5::Md5;
-use crate::metadata::{write_blocks, Metadata, StreamInfo};
+use crate::metadata::{write_blocks, Metadata, SeekPoint, StreamInfo, MAX_BLOCK_LEN};
 use crate::subframe::{Effort, FixedOrder, Subframe};
 
 /// Kind of audio to encode.
@@ -61,6 +61,12 @@ pub struct EncoderOptions {
     /// time. The audio of 16 large blocks is collected before it is written, so
     /// this is not for live streams. Below a `block_size` of 128 it does nothing.
     pub variable_blocks: bool,
+    /// Write a seek table with this many entries of 18 bytes, spread evenly.
+    /// Some players need one to jump to a position. The `flac` program writes
+    /// one for every ten seconds. The presets have 0, which means no table.
+    ///
+    /// Only [`FlacWriter::finish`] and [`encode`] can fill the table.
+    pub seek_points: u32,
 }
 
 impl EncoderOptions {
@@ -71,6 +77,7 @@ impl EncoderOptions {
         max_partition_order: 4,
         exhaustive: false,
         variable_blocks: false,
+        seek_points: 0,
     };
     /// A good balance. This is the default.
     pub const BALANCED: Self = EncoderOptions {
@@ -79,6 +86,7 @@ impl EncoderOptions {
         max_partition_order: 6,
         exhaustive: false,
         variable_blocks: false,
+        seek_points: 0,
     };
     /// Slow, for small files.
     pub const SMALLEST: Self = EncoderOptions {
@@ -87,6 +95,7 @@ impl EncoderOptions {
         max_partition_order: 8,
         exhaustive: true,
         variable_blocks: false,
+        seek_points: 0,
     };
     /// Very slow, for the smallest files. The size of the blocks varies.
     pub const EXTREME: Self = EncoderOptions {
@@ -95,6 +104,7 @@ impl EncoderOptions {
         max_partition_order: 8,
         exhaustive: true,
         variable_blocks: true,
+        seek_points: 0,
     };
 
     /// Makes the most of sample rates above 48 kHz, where the subset allows
@@ -147,6 +157,8 @@ pub struct FlacWriter<W> {
     output: W,
     /// Number of bytes written so far.
     written: u64,
+    /// Number of bytes before the first frame.
+    header_len: u64,
     info: StreamInfo,
     /// Samples waiting to be encoded, for each channel of each block. All blocks
     /// are encoded together once the last one is complete.
@@ -163,10 +175,59 @@ pub struct FlacWriter<W> {
     exhaustive: bool,
     splitter: Option<Splitter>,
     md5: Md5,
+    seek_points: SeekPoints,
+}
+
+/// Remembers where frames are, for a seek table.
+struct SeekPoints {
+    /// Number of entries in the table.
+    wanted: usize,
+    /// Every so many frames are in the list.
+    step: u64,
+    list: Vec<SeekPoint>,
+}
+
+impl SeekPoints {
+    const PLACEHOLDER: SeekPoint = SeekPoint { sample: u64::MAX, offset: 0, samples: 0 };
+
+    fn push(&mut self, frame_number: u64, point: SeekPoint) {
+        if self.wanted == 0 || frame_number % self.step != 0 {
+            return;
+        }
+        // More are kept than wanted, because the length is not known yet.
+        if self.list.len() >= (8 * self.wanted).max(1024) {
+            let mut index = 0;
+            self.list.retain(|_| {
+                index += 1;
+                index % 2 == 1
+            });
+            self.step *= 2;
+            if frame_number % self.step != 0 {
+                return;
+            }
+        }
+        self.list.push(point);
+    }
+
+    /// The table for audio of this length, filled up with placeholders.
+    fn table(&self, total: u64) -> Metadata {
+        let wanted = self.wanted as u64;
+        let mut table: Vec<SeekPoint> = Vec::with_capacity(self.wanted);
+        for i in 0..wanted {
+            let target = (u128::from(total) * u128::from(i) / u128::from(wanted)) as u64;
+            let index = self.list.partition_point(|p| p.sample <= target);
+            table.extend(index.checked_sub(1).map(|i| self.list[i]));
+        }
+        table.dedup();
+        table.resize(self.wanted, Self::PLACEHOLDER);
+        Metadata::SeekTable(table)
+    }
 }
 
 impl<W: Write> FlacWriter<W> {
-    /// Checks the settings and writes the metadata, which can be empty.
+    /// Checks the settings and writes the metadata, which can be empty. A block
+    /// of [`Metadata::Padding`] with 8192 bytes or so leaves room to change tags
+    /// later with [`edit_metadata`](crate::edit_metadata).
     pub fn new(
         mut output: W,
         format: AudioFormat,
@@ -202,8 +263,19 @@ impl<W: Write> FlacWriter<W> {
             bits_per_sample,
             ..Default::default()
         };
+        let seek_points =
+            SeekPoints { wanted: options.seek_points as usize, step: 1, list: Vec::new() };
         let mut header = Vec::new();
-        write_blocks(&mut header, &info, metadata)?;
+        if seek_points.wanted == 0 {
+            write_blocks(&mut header, &info, metadata)?;
+        } else if seek_points.wanted > MAX_SEEK_POINTS {
+            return Err(Error::Unsupported("number of seek points"));
+        } else {
+            // It comes first, where `finish` will find it.
+            let all: Vec<_> =
+                std::iter::once(seek_points.table(0)).chain(metadata.iter().cloned()).collect();
+            write_blocks(&mut header, &info, &all)?;
+        }
         output.write_all(&header)?;
         let effort = Effort {
             max_lpc_order: options.max_lpc_order as usize,
@@ -227,6 +299,8 @@ impl<W: Write> FlacWriter<W> {
                 .map_or(options.block_size as usize, |s| s.step * Splitter::STEPS),
             splitter,
             md5: Md5::new(),
+            header_len: header.len() as u64,
+            seek_points,
         })
     }
 
@@ -346,14 +420,22 @@ impl<W: Write> FlacWriter<W> {
         let (first_frame, first_sample) = (self.frame_number, self.samples);
         let (capacity, splitter) = (self.capacity as u64, &self.splitter);
         let encode = |i: usize| match splitter {
-            None => vec![encode_frame(&blocks[i], first_frame + i as u64, info, effort)],
+            None => {
+                let frame = encode_frame(&blocks[i], first_frame + i as u64, info, effort);
+                vec![(frame, blocks[i][0].len())]
+            }
             Some(s) => s.encode(&blocks[i], first_sample + i as u64 * capacity, info),
         };
         let update_md5 = || blocks.iter().for_each(|b| md5.update_samples(b, info.bits_per_sample));
         let frames = in_parallel(self.threads, blocks.len(), encode, update_md5);
 
         for (frames, block) in frames.iter().zip(&mut self.blocks) {
-            for frame in frames {
+            let mut sample = self.samples;
+            for (frame, len) in frames {
+                let offset = self.written - self.header_len;
+                let point = SeekPoint { sample, offset, samples: *len as u16 };
+                self.seek_points.push(self.frame_number, point);
+                sample += *len as u64;
                 self.output.write_all(frame)?;
                 let size = frame.len() as u32;
                 let info = &mut self.info;
@@ -370,6 +452,9 @@ impl<W: Write> FlacWriter<W> {
         Ok(())
     }
 }
+
+/// As many as fit in a block.
+const MAX_SEEK_POINTS: usize = MAX_BLOCK_LEN / 18;
 
 /// Calls `job` with all numbers below `count` and returns the results in order.
 /// This thread does `other` first and then helps.
@@ -415,6 +500,12 @@ impl<W: Write + Seek> FlacWriter<W> {
         let start = end.checked_sub(self.written).ok_or(Error::Unsupported("moved output"))? + 8;
         self.output.seek(SeekFrom::Start(start))?;
         self.output.write_all(&self.info.body())?;
+        if self.seek_points.wanted > 0 {
+            let (_, table) = self.seek_points.table(self.samples).to_block()?;
+            // Behind the header of that block.
+            self.output.seek(SeekFrom::Current(4))?;
+            self.output.write_all(&table)?;
+        }
         self.output.seek(SeekFrom::Start(end))?;
         self.output.flush()?;
         Ok(self.output)
@@ -490,8 +581,13 @@ impl Splitter {
     }
 
     /// Encodes samples that start at `first_sample` in the stream. Returns the
-    /// frames.
-    fn encode(&self, samples: &[Vec<i32>], first_sample: u64, info: &StreamInfo) -> Vec<Vec<u8>> {
+    /// frames and their numbers of samples.
+    fn encode(
+        &self,
+        samples: &[Vec<i32>],
+        first_sample: u64,
+        info: &StreamInfo,
+    ) -> Vec<(Vec<u8>, usize)> {
         let len = samples[0].len();
         let block = |start: usize, end: usize| -> Vec<&[i32]> {
             samples.iter().map(|c| &c[start..end]).collect()
@@ -532,7 +628,8 @@ impl Splitter {
             let shorter = effort.is_none().then(|| Self::effort(&self.options, to - from));
             if let Some(effort) = effort.or(shorter.as_ref()) {
                 let number = first_sample + from as u64;
-                frames.push(encode_frame(&block(from, to), number, info, &effort.output));
+                let frame = encode_frame(&block(from, to), number, info, &effort.output);
+                frames.push((frame, to - from));
             }
             end = start;
         }

@@ -4,6 +4,15 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 ## Unreleased
 
+- `edit_metadata` changes tags, pictures and other metadata of a file without
+  encoding the audio again. `replace_metadata` and `copy_with_metadata` do the
+  same for other sources. `VorbisComment` has `find_or_add`, `set`, `add` and
+  `remove`.
+- `EncoderOptions::seek_points` makes the encoder write a seek table.
+- Metadata that breaks the rules of the format is now refused with an error:
+  several blocks of tags or seek tables, seek tables that are not sorted, tags
+  without a valid name, and inconsistent cue sheets. This can affect programs
+  that copy such metadata from a damaged file.
 - `FlacReader::next_stream` also finds the next one of several FLAC files that
   were joined end to end. Before, everything after the first was left out without
   an error, and seeking could end up in the wrong file.
