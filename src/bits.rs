@@ -138,7 +138,7 @@ pub(crate) struct BitWriter {
     bytes: Vec<u8>,
     /// Bits not written yet, in the lowest `count` positions.
     cache: u64,
-    /// Always below 8 between calls.
+    /// Always below 32 between calls.
     count: u32,
 }
 
@@ -147,17 +147,25 @@ impl BitWriter {
     #[inline(always)]
     pub(crate) fn write(&mut self, bits: u32, value: u64) {
         debug_assert!(bits <= 56);
+        if bits > 32 {
+            self.write_short(bits - 32, value >> 32);
+            self.write_short(32, value);
+        } else {
+            self.write_short(bits, value);
+        }
+    }
+
+    /// The same for at most 32 bits.
+    #[inline(always)]
+    fn write_short(&mut self, bits: u32, value: u64) {
         let mask = (1u64 << bits) - 1;
         self.cache = (self.cache << bits) | (value & mask);
         self.count += bits;
-        // Move all whole bytes out.
-        let left = self.count % 8;
-        let whole = (self.count / 8) as usize;
-        let aligned = (self.cache >> left) << 1 << (63 - (self.count - left));
-        if whole > 0 {
-            self.bytes.extend_from_slice(&aligned.to_be_bytes()[..whole]);
+        if self.count >= 32 {
+            self.count -= 32;
+            let whole = (self.cache >> self.count) as u32;
+            self.bytes.extend_from_slice(&whole.to_be_bytes());
         }
-        self.count = left;
     }
 
     pub(crate) fn write_signed(&mut self, bits: u32, value: i64) {
@@ -175,16 +183,27 @@ impl BitWriter {
 
     /// Fills the last byte up with zero bits.
     pub(crate) fn align(&mut self) {
-        self.write((8 - self.count) % 8, 0);
+        self.write((32 - self.count) % 8, 0);
+    }
+
+    /// Moves all bits out of the cache.
+    fn flush(&mut self) {
+        debug_assert_eq!(self.count % 8, 0);
+        while self.count > 0 {
+            self.count -= 8;
+            self.bytes.push((self.cache >> self.count) as u8);
+        }
     }
 
     /// Everything written so far. Call it at a byte boundary.
-    pub(crate) fn bytes(&self) -> &[u8] {
-        debug_assert_eq!(self.count, 0);
+    pub(crate) fn bytes(&mut self) -> &[u8] {
+        self.flush();
         &self.bytes
     }
 
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
+    /// The same, when nothing more is to follow.
+    pub(crate) fn into_bytes(mut self) -> Vec<u8> {
+        self.flush();
         self.bytes
     }
 }
@@ -203,7 +222,8 @@ mod tests {
             w.write_signed(9, -(i as i64 % 256));
         }
         w.align();
-        let mut r = BitReader::new(w.bytes());
+        let bytes = w.into_bytes();
+        let mut r = BitReader::new(&bytes);
         for i in 0..2000u64 {
             let bits = (i * 7 % 57) as u32;
             let expected = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) & ((1 << bits) - 1);
@@ -212,7 +232,7 @@ mod tests {
             assert_eq!(r.read_signed(9).unwrap(), -(i as i64 % 256));
         }
         assert!(r.align());
-        assert_eq!(r.byte_position(), w.bytes().len());
+        assert_eq!(r.byte_position(), bytes.len());
         assert!(matches!(r.read(1), Err(Error::UnexpectedEnd)));
         assert!(matches!(r.read_unary(), Err(Error::UnexpectedEnd)));
     }

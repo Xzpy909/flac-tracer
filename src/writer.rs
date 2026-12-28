@@ -1,6 +1,8 @@
 //! Encoding of a whole FLAC stream.
 
 use std::io::{Cursor, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use crate::bits::BitWriter;
 use crate::crc::{crc16, crc8};
@@ -96,8 +98,12 @@ pub struct FlacWriter<W> {
     /// Number of bytes written so far.
     written: u64,
     info: StreamInfo,
-    /// Samples waiting for their block to be complete, for each channel.
-    block: Vec<Vec<i32>>,
+    /// Samples waiting to be encoded, for each channel of each block. All blocks
+    /// are encoded together once the last one is complete.
+    blocks: Vec<Vec<Vec<i32>>>,
+    /// Number of blocks that are complete. The next one is being filled.
+    full: usize,
+    threads: usize,
     frame_number: u64,
     samples: u64,
     effort: Effort,
@@ -152,7 +158,9 @@ impl<W: Write> FlacWriter<W> {
             output,
             written: header.len() as u64,
             info,
-            block: vec![Vec::with_capacity(options.block_size as usize); channels as usize],
+            blocks: vec![vec![Vec::new(); channels as usize]],
+            full: 0,
+            threads: 1,
             frame_number: 0,
             samples: 0,
             effort,
@@ -161,10 +169,24 @@ impl<W: Write> FlacWriter<W> {
         })
     }
 
+    /// Encodes with this many threads instead of one. The output stays the same.
+    ///
+    /// Several blocks are then collected before they are written together, so
+    /// this is not for live streams. `std::thread::available_parallelism` tells
+    /// how many threads make sense.
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads.max(1);
+        // Enough blocks for each thread to make up for starting it.
+        let blocks = if self.threads == 1 { 1 } else { self.threads.saturating_mul(8) };
+        let channels = self.info.channels as usize;
+        self.blocks.resize_with(blocks.max(self.full + 1), || vec![Vec::new(); channels]);
+        self
+    }
+
     /// Encodes samples that alternate between the channels. The length has to
     /// be a multiple of the number of channels.
     pub fn write_interleaved(&mut self, samples: &[i32]) -> Result<()> {
-        let channels = self.block.len();
+        let channels = self.info.channels as usize;
         if samples.len() % channels != 0 {
             return Err(Error::Unsupported("samples for only some of the channels"));
         }
@@ -172,10 +194,10 @@ impl<W: Write> FlacWriter<W> {
         let mut rest = samples;
         while !rest.is_empty() {
             let (now, later) = rest.split_at(rest.len().min(self.room() * channels));
-            for (c, block) in self.block.iter_mut().enumerate() {
+            for (c, block) in self.blocks[self.full].iter_mut().enumerate() {
                 block.extend(now.iter().skip(c).step_by(channels));
             }
-            self.write_full_block()?;
+            self.finish_full_block()?;
             rest = later;
         }
         Ok(())
@@ -185,7 +207,9 @@ impl<W: Write> FlacWriter<W> {
     /// those from [`Frame::channels`](crate::Frame::channels).
     pub fn write_channels(&mut self, channels: &[impl AsRef<[i32]>]) -> Result<()> {
         let len = channels.first().map_or(0, |c| c.as_ref().len());
-        if channels.len() != self.block.len() || channels.iter().any(|c| c.as_ref().len() != len) {
+        if channels.len() != self.info.channels as usize
+            || channels.iter().any(|c| c.as_ref().len() != len)
+        {
             return Err(Error::Unsupported("samples for only some of the channels"));
         }
         for channel in channels {
@@ -194,10 +218,10 @@ impl<W: Write> FlacWriter<W> {
         let mut start = 0;
         while start < len {
             let end = len.min(start + self.room());
-            for (block, channel) in self.block.iter_mut().zip(channels) {
+            for (block, channel) in self.blocks[self.full].iter_mut().zip(channels) {
                 block.extend(&channel.as_ref()[start..end]);
             }
-            self.write_full_block()?;
+            self.finish_full_block()?;
             start = end;
         }
         Ok(())
@@ -221,45 +245,92 @@ impl<W: Write> FlacWriter<W> {
 
     /// Number of samples per channel that still fit in the current block.
     fn room(&self) -> usize {
-        usize::from(self.info.max_block_size) - self.block[0].len()
+        usize::from(self.info.max_block_size) - self.blocks[self.full][0].len()
     }
 
-    fn write_full_block(&mut self) -> Result<()> {
+    fn finish_full_block(&mut self) -> Result<()> {
         if self.room() == 0 {
-            self.write_block()?;
+            self.full += 1;
+            if self.full == self.blocks.len() {
+                self.write_full_blocks()?;
+            }
         }
         Ok(())
     }
 
     fn write_last_block(&mut self) -> Result<()> {
-        let len = self.block[0].len();
+        let mut last = std::mem::take(&mut self.blocks[self.full]);
+        self.write_full_blocks()?;
+        let len = last[0].len();
         if len > 0 {
             self.effort.windows = windows(len, self.exhaustive);
-            self.write_block()?;
+            std::mem::swap(&mut self.blocks[0], &mut last);
+            self.full = 1;
+            self.write_full_blocks()?;
         }
         self.output.flush()?;
         Ok(())
     }
 
-    fn write_block(&mut self) -> Result<()> {
-        if self.frame_number >= 1 << 31 {
+    /// Encodes the first `full` blocks and empties them.
+    fn write_full_blocks(&mut self) -> Result<()> {
+        let blocks = &self.blocks[..self.full];
+        if self.frame_number + blocks.len() as u64 > 1 << 31 {
             return Err(Error::Unsupported("more than 2^31 frames"));
         }
-        self.md5.update_samples(&self.block, self.info.bits_per_sample);
-        let frame = encode_frame(&self.block, self.frame_number, &self.info, &self.effort);
-        self.output.write_all(&frame)?;
+        let (info, effort, md5) = (&self.info, &self.effort, &mut self.md5);
+        let first = self.frame_number;
+        let encode = |i: usize| encode_frame(&blocks[i], first + i as u64, info, effort);
+        let update_md5 = || blocks.iter().for_each(|b| md5.update_samples(b, info.bits_per_sample));
+        let frames = in_parallel(self.threads, blocks.len(), encode, update_md5);
 
-        let size = frame.len() as u32;
-        let info = &mut self.info;
-        info.max_frame_size = info.max_frame_size.max(size);
-        info.min_frame_size =
-            if self.frame_number == 0 { size } else { info.min_frame_size.min(size) };
-        self.written += u64::from(size);
-        self.samples += self.block[0].len() as u64;
-        self.frame_number += 1;
-        self.block.iter_mut().for_each(Vec::clear);
+        for (frame, block) in frames.iter().zip(&mut self.blocks) {
+            self.output.write_all(frame)?;
+            let size = frame.len() as u32;
+            let info = &mut self.info;
+            info.max_frame_size = info.max_frame_size.max(size);
+            info.min_frame_size =
+                if self.frame_number == 0 { size } else { info.min_frame_size.min(size) };
+            self.written += u64::from(size);
+            self.samples += block[0].len() as u64;
+            self.frame_number += 1;
+            block.iter_mut().for_each(Vec::clear);
+        }
+        self.full = 0;
         Ok(())
     }
+}
+
+/// Calls `job` with all numbers below `count` and returns the results in order.
+/// This thread does `other` first and then helps.
+fn in_parallel<T: Send>(
+    threads: usize,
+    count: usize,
+    job: impl Fn(usize) -> T + Sync,
+    other: impl FnOnce(),
+) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let numbers = std::iter::repeat_with(|| next.fetch_add(1, Ordering::Relaxed));
+        numbers.take_while(|&i| i < count).map(|i| (i, job(i))).collect::<Vec<_>>()
+    };
+    let mut results = thread::scope(|scope| {
+        // If a thread cannot be started, the others do its share.
+        let helpers: Vec<_> = (1..threads.min(count))
+            .map_while(|_| thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        other();
+        let mut results = work();
+        for helper in helpers {
+            match helper.join() {
+                Ok(more) => results.extend(more),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        results
+    });
+    results.sort_unstable_by_key(|r| r.0);
+    results.into_iter().map(|r| r.1).collect()
 }
 
 impl<W: Write + Seek> FlacWriter<W> {
