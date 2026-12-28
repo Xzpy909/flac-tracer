@@ -50,8 +50,9 @@ writer.write_interleaved(&samples)?;
 writer.finish()?;
 ```
 
-There are three presets: `FAST`, `BALANCED` (the default) and `SMALLEST`. The
-audio is the same with each of them. With `for_sample_rate`, as in
+There are four presets: `FAST`, `BALANCED` (the default), `SMALLEST` and the very
+slow `EXTREME`, which varies the size of the blocks to suit the sound. The audio
+is the same with each of them. With `for_sample_rate`, as in
 `EncoderOptions::SMALLEST.for_sample_rate(96000)`, files with more than 48 kHz
 get smaller still. `with_threads` makes the writer use several processor cores
 for the same output.
@@ -64,8 +65,8 @@ for the same output.
   encrypted tracks. In Matroska also tracks that are compressed once more with
   zlib. Tags of the whole file are read if the FLAC track has none itself.
 - Edit lists in MP4, which can hide some of the audio. All of it is decoded.
-- The encoder does not write seek tables by itself, always uses blocks of one
-  size, and stores 32-bit stereo without combining the channels.
+- The encoder does not write seek tables by itself, and stores 32-bit stereo
+  without combining the channels.
 
 ## Testing
 
@@ -79,7 +80,7 @@ Two small programs help with trying things out:
 
 ```
 cargo run --release --example decode -- input.flac [output.raw]
-cargo run --release --example reencode -- input.flac output.flac [fast|balanced|smallest] [threads]
+cargo run --release --example reencode -- input.flac output.flac [fast|balanced|smallest|extreme] [threads]
 ```
 
 ## License

@@ -26,7 +26,7 @@ pub struct AudioFormat {
 
 /// How hard to try to make the output small. The audio is the same in any case.
 ///
-/// The three presets stay within the part of the format that every player
+/// The presets stay within the part of the format that every player
 /// should support, the "streamable subset", as long as the sample rate and the
 /// bit depth are common ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +43,11 @@ pub struct EncoderOptions {
     pub max_partition_order: u32,
     /// Try several predictors for each block instead of one.
     pub exhaustive: bool,
+    /// Use blocks of different sizes, to suit the sound. `block_size` is then
+    /// the largest, and the smallest is an eighth of it. This takes much more
+    /// time. The audio of 16 large blocks is collected before it is written, so
+    /// this is not for live streams. Below a `block_size` of 128 it does nothing.
+    pub variable_blocks: bool,
 }
 
 impl EncoderOptions {
@@ -52,6 +57,7 @@ impl EncoderOptions {
         max_lpc_order: 0,
         max_partition_order: 4,
         exhaustive: false,
+        variable_blocks: false,
     };
     /// A good balance. This is the default.
     pub const BALANCED: Self = EncoderOptions {
@@ -59,13 +65,23 @@ impl EncoderOptions {
         max_lpc_order: 8,
         max_partition_order: 6,
         exhaustive: false,
+        variable_blocks: false,
     };
-    /// Slow, for the smallest files.
+    /// Slow, for small files.
     pub const SMALLEST: Self = EncoderOptions {
         block_size: 4096,
         max_lpc_order: 12,
         max_partition_order: 8,
         exhaustive: true,
+        variable_blocks: false,
+    };
+    /// Very slow, for the smallest files. The size of the blocks varies.
+    pub const EXTREME: Self = EncoderOptions {
+        block_size: 4608,
+        max_lpc_order: 12,
+        max_partition_order: 8,
+        exhaustive: true,
+        variable_blocks: true,
     };
 
     /// Makes the most of sample rates above 48 kHz, where the subset allows
@@ -127,8 +143,12 @@ pub struct FlacWriter<W> {
     threads: usize,
     frame_number: u64,
     samples: u64,
+    /// Samples per channel in one entry of `blocks`. This is one block of the
+    /// stream, or more if their size is variable.
+    capacity: usize,
     effort: Effort,
     exhaustive: bool,
+    splitter: Option<Splitter>,
     md5: Md5,
 }
 
@@ -159,8 +179,10 @@ impl<W: Write> FlacWriter<W> {
         if options.max_partition_order > 15 {
             return Err(Error::Unsupported("partition order"));
         }
+        let splitter = options.variable_blocks.then(|| Splitter::new(&options)).flatten();
         let info = StreamInfo {
-            min_block_size: options.block_size as u16,
+            // If the sizes vary, these are only bounds.
+            min_block_size: splitter.as_ref().map_or(options.block_size, |s| s.step as u32) as u16,
             max_block_size: options.block_size as u16,
             sample_rate,
             channels,
@@ -186,6 +208,10 @@ impl<W: Write> FlacWriter<W> {
             samples: 0,
             effort,
             exhaustive: options.exhaustive,
+            capacity: splitter
+                .as_ref()
+                .map_or(options.block_size as usize, |s| s.step * Splitter::STEPS),
+            splitter,
             md5: Md5::new(),
         })
     }
@@ -198,7 +224,8 @@ impl<W: Write> FlacWriter<W> {
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.threads = threads.max(1);
         // Enough blocks for each thread to make up for starting it.
-        let blocks = if self.threads == 1 { 1 } else { self.threads.saturating_mul(8) };
+        let each = if self.splitter.is_some() { 2 } else { 8 };
+        let blocks = if self.threads == 1 { 1 } else { self.threads.saturating_mul(each) };
         let channels = self.info.channels as usize;
         self.blocks.resize_with(blocks.max(self.full + 1), || vec![Vec::new(); channels]);
         self
@@ -266,7 +293,7 @@ impl<W: Write> FlacWriter<W> {
 
     /// Number of samples per channel that still fit in the current block.
     fn room(&self) -> usize {
-        usize::from(self.info.max_block_size) - self.blocks[self.full][0].len()
+        self.capacity - self.blocks[self.full][0].len()
     }
 
     fn finish_full_block(&mut self) -> Result<()> {
@@ -284,7 +311,9 @@ impl<W: Write> FlacWriter<W> {
         self.write_full_blocks()?;
         let len = last[0].len();
         if len > 0 {
-            self.effort.windows = windows(len, self.exhaustive);
+            if self.splitter.is_none() {
+                self.effort.windows = windows(len, self.exhaustive);
+            }
             std::mem::swap(&mut self.blocks[0], &mut last);
             self.full = 1;
             self.write_full_blocks()?;
@@ -300,21 +329,27 @@ impl<W: Write> FlacWriter<W> {
             return Err(Error::Unsupported("more than 2^31 frames"));
         }
         let (info, effort, md5) = (&self.info, &self.effort, &mut self.md5);
-        let first = self.frame_number;
-        let encode = |i: usize| encode_frame(&blocks[i], first + i as u64, info, effort);
+        let (first_frame, first_sample) = (self.frame_number, self.samples);
+        let (capacity, splitter) = (self.capacity as u64, &self.splitter);
+        let encode = |i: usize| match splitter {
+            None => vec![encode_frame(&blocks[i], first_frame + i as u64, info, effort)],
+            Some(s) => s.encode(&blocks[i], first_sample + i as u64 * capacity, info),
+        };
         let update_md5 = || blocks.iter().for_each(|b| md5.update_samples(b, info.bits_per_sample));
         let frames = in_parallel(self.threads, blocks.len(), encode, update_md5);
 
-        for (frame, block) in frames.iter().zip(&mut self.blocks) {
-            self.output.write_all(frame)?;
-            let size = frame.len() as u32;
-            let info = &mut self.info;
-            info.max_frame_size = info.max_frame_size.max(size);
-            info.min_frame_size =
-                if self.frame_number == 0 { size } else { info.min_frame_size.min(size) };
-            self.written += u64::from(size);
+        for (frames, block) in frames.iter().zip(&mut self.blocks) {
+            for frame in frames {
+                self.output.write_all(frame)?;
+                let size = frame.len() as u32;
+                let info = &mut self.info;
+                info.max_frame_size = info.max_frame_size.max(size);
+                info.min_frame_size =
+                    if self.frame_number == 0 { size } else { info.min_frame_size.min(size) };
+                self.written += u64::from(size);
+                self.frame_number += 1;
+            }
             self.samples += block[0].len() as u64;
-            self.frame_number += 1;
             block.iter_mut().for_each(Vec::clear);
         }
         self.full = 0;
@@ -395,14 +430,115 @@ fn windows(len: usize, exhaustive: bool) -> Vec<Vec<f64>> {
     windows
 }
 
-fn encode_frame(block: &[Vec<i32>], number: u64, info: &StreamInfo, effort: &Effort) -> Vec<u8> {
+/// Splits audio into blocks of different sizes.
+struct Splitter {
+    /// All blocks start at a multiple of this.
+    step: usize,
+    /// Settings for each of the `SIZES`.
+    efforts: Vec<SplitEffort>,
+    options: EncoderOptions,
+}
+
+struct SplitEffort {
+    /// Quick settings to compare the sizes with.
+    compare: Effort,
+    /// The settings for the output.
+    output: Effort,
+}
+
+impl Splitter {
+    /// Sizes to try, in steps. Those left out would add little.
+    const SIZES: [usize; 6] = [1, 2, 3, 4, 6, 8];
+    const LARGEST: usize = 8;
+    /// How many steps are split together.
+    const STEPS: usize = 16 * Self::LARGEST;
+
+    /// Returns `None` if the blocks are too small to be split.
+    fn new(options: &EncoderOptions) -> Option<Self> {
+        let step = options.block_size as usize / Self::LARGEST;
+        let efforts = Self::SIZES.iter().map(|size| Self::effort(options, size * step)).collect();
+        (step >= 16).then_some(Splitter { step, efforts, options: *options })
+    }
+
+    /// Settings for a block of `len` samples.
+    fn effort(options: &EncoderOptions, len: usize) -> SplitEffort {
+        let effort = |max_order: u32, max_partition_order: u32, exhaustive| Effort {
+            max_lpc_order: options.max_lpc_order.min(max_order) as usize,
+            max_partition_order: options.max_partition_order.min(max_partition_order),
+            windows: windows(len, exhaustive),
+        };
+        SplitEffort { compare: effort(8, 5, false), output: effort(32, 15, options.exhaustive) }
+    }
+
+    /// Encodes samples that start at `first_sample` in the stream. Returns the
+    /// frames.
+    fn encode(&self, samples: &[Vec<i32>], first_sample: u64, info: &StreamInfo) -> Vec<Vec<u8>> {
+        let len = samples[0].len();
+        let block = |start: usize, end: usize| -> Vec<&[i32]> {
+            samples.iter().map(|c| &c[start..end]).collect()
+        };
+        // Only the last block of the stream can end between two steps.
+        let steps = len.div_ceil(self.step);
+        let range = |start: usize, end: usize| (start * self.step, len.min(end * self.step));
+
+        // For everything up to each step, the smallest size and where the last
+        // block starts then.
+        let mut best = vec![(u64::MAX, 0); steps + 1];
+        best[0].0 = 0;
+        for start in 0..steps {
+            for (size, effort) in Self::SIZES.iter().zip(&self.efforts) {
+                let end = start + size;
+                if end > steps {
+                    break;
+                }
+                let (from, to) = range(start, end);
+                let shorter =
+                    (to - from < size * self.step).then(|| Self::effort(&self.options, to - from));
+                let effort = &shorter.as_ref().unwrap_or(effort).compare;
+                let (_, subframes) = choose_subframes(&block(from, to), info, effort);
+                let cost = subframes.iter().map(|s| s.cost).sum::<u64>() + FRAME_OVERHEAD;
+                if best[start].0 + cost < best[end].0 {
+                    best[end] = (best[start].0 + cost, start);
+                }
+            }
+        }
+
+        let mut frames = Vec::new();
+        let mut end = steps;
+        while end > 0 {
+            let start = best[end].1;
+            let (from, to) = range(start, end);
+            let index = Self::SIZES.iter().position(|size| *size == end - start);
+            let effort = index.filter(|_| to == end * self.step).map(|i| &self.efforts[i]);
+            let shorter = effort.is_none().then(|| Self::effort(&self.options, to - from));
+            if let Some(effort) = effort.or(shorter.as_ref()) {
+                let number = first_sample + from as u64;
+                frames.push(encode_frame(&block(from, to), number, info, &effort.output));
+            }
+            end = start;
+        }
+        frames.reverse();
+        frames
+    }
+}
+
+/// About the size of a frame without its subframes, in bits.
+const FRAME_OVERHEAD: u64 = 14 * 8;
+
+/// Finds the best way to store the channels of a frame.
+fn choose_subframes(
+    block: &[impl AsRef<[i32]>],
+    info: &StreamInfo,
+    effort: &Effort,
+) -> (ChannelMode, Vec<Subframe>) {
     let bits = info.bits_per_sample;
     let mut mode = ChannelMode::Independent;
-    let mut subframes: Vec<_> = block.iter().map(|c| Subframe::new(c, bits, effort)).collect();
+    let mut subframes: Vec<_> =
+        block.iter().map(|c| Subframe::new(c.as_ref(), bits, effort)).collect();
     // The difference of two 32-bit channels would need 33 bits. Such audio is
     // rare, so it goes without.
     if let ([left, right], true) = (block, bits < 32) {
-        let pairs = || left.iter().zip(right);
+        let pairs = || left.as_ref().iter().zip(right.as_ref());
         let mid: Vec<i32> = pairs().map(|(l, r)| (l + r) >> 1).collect();
         let side: Vec<i32> = pairs().map(|(l, r)| l - r).collect();
         let mid = Subframe::new(&mid, bits, effort);
@@ -423,8 +559,18 @@ fn encode_frame(block: &[Vec<i32>], number: u64, info: &StreamInfo, effort: &Eff
         }
     }
 
+    (mode, subframes)
+}
+
+fn encode_frame(
+    block: &[impl AsRef<[i32]>],
+    number: u64,
+    info: &StreamInfo,
+    effort: &Effort,
+) -> Vec<u8> {
+    let (mode, subframes) = choose_subframes(block, info, effort);
     let mut out = BitWriter::default();
-    write_header(&mut out, block[0].len() as u32, mode, number, info);
+    write_header(&mut out, block[0].as_ref().len() as u32, mode, number, info);
     for subframe in &subframes {
         subframe.write(&mut out);
     }
@@ -441,8 +587,9 @@ fn write_header(
     number: u64,
     info: &StreamInfo,
 ) {
-    // Sync code, and a zero bit for blocks of the same size.
-    out.write(16, 0xFFF8);
+    // Sync code, and whether the size of the blocks is variable.
+    out.write(15, 0x7FFC);
+    out.write(1, u64::from(info.min_block_size != info.max_block_size));
     let size_code = match block_size {
         192 => 1,
         576 | 1152 | 2304 | 4608 => (block_size / 144).trailing_zeros(),
