@@ -18,6 +18,10 @@ const MAX_FRAME_LEN: usize = 1 << 24;
 /// How far to look for a first frame in input that does not start like FLAC.
 const MAX_JUNK: u64 = 1 << 22;
 
+/// How every FLAC file starts: the marker, and the type and size of STREAMINFO.
+/// The highest bit of the type is set if no other metadata follows.
+const FILE_START: [u8; 8] = *b"fLaC\0\0\0\x22";
+
 /// Decodes a FLAC stream frame by frame.
 ///
 /// ```
@@ -44,6 +48,9 @@ pub struct FlacReader<R> {
     numbering: Numbering,
     /// Distance from the start of the input to the first frame.
     audio_start: u64,
+    /// Where the next of several joined FLAC files starts, once that was
+    /// needed. The largest number if there is none.
+    next_start: Option<u64>,
     frame: Frame,
     wide: Vec<i64>,
     /// Number of the sample after the last decoded frame.
@@ -84,9 +91,9 @@ impl<R: Read> FlacReader<R> {
     /// metadata, such as recordings of a broadcast; the properties of the
     /// first frame are then reported as those of the stream.
     ///
-    /// In an Ogg, Matroska or MP4 file, this reads the first FLAC stream. Go on
-    /// with [`next_stream`](Self::next_stream) if there may be more. Many MP4
-    /// files only work with [`new_seekable`](Self::new_seekable).
+    /// This reads the first FLAC stream. Go on with
+    /// [`next_stream`](Self::next_stream) if there may be more. Many MP4 files
+    /// only work with [`new_seekable`](Self::new_seekable).
     pub fn new(input: R) -> Result<Self> {
         let mut input = Input::new(input);
         skip_id3v2(&mut input)?;
@@ -123,6 +130,7 @@ impl<R: Read> FlacReader<R> {
         let (info, numbering) = begin(&mut input, info, &mut frame, &mut wide)?;
         Ok(FlacReader {
             audio_start,
+            next_start: None,
             input,
             info,
             metadata,
@@ -136,20 +144,20 @@ impl<R: Read> FlacReader<R> {
         })
     }
 
-    /// Goes to the next FLAC stream that comes after the current one in an Ogg
-    /// or Matroska file, wherever decoding is right now. Internet radio starts
-    /// a new stream with each song, for example. The properties, the metadata
-    /// and the checksum are then those of the new stream, and its first sample
-    /// is number 0 again.
+    /// Goes to the next FLAC stream that comes after the current one, wherever
+    /// decoding is right now. There are several in FLAC, Ogg and Matroska files
+    /// that were joined end to end, and internet radio starts a new one with
+    /// each song, for example. The properties, the metadata and the checksum
+    /// are then those of the new stream, and its first sample is number 0 again.
     ///
     /// Returns `false` if there is none. Nothing is left to decode then. In MP4
-    /// files and in FLAC files that were joined without a container, further
-    /// streams are not found so far.
+    /// files, further streams are not found so far.
     pub fn next_stream(&mut self) -> Result<bool> {
         self.state = State::Finished;
         self.pending = false;
         self.md5 = None;
         let Some(blocks) = self.input.next_stream()? else { return Ok(false) };
+        self.next_start = None;
         self.audio_start = self.input.position();
         (self.info, self.numbering) =
             begin(&mut self.input, blocks.info, &mut self.frame, &mut self.wide)?;
@@ -175,6 +183,7 @@ impl<R: Read> FlacReader<R> {
     }
 
     /// Decodes the next frame. Returns `None` at the end of the stream.
+    /// Another one may follow, which only [`next_stream`](Self::next_stream) tells.
     ///
     /// Damage is reported once as an error. Decoding can go on after it: the
     /// next call looks for the next intact frame, and
@@ -250,6 +259,7 @@ impl<R: Read> FlacReader<R> {
         // An ID3v1 tag takes up exactly the last 128 bytes.
         let at_end = rest.is_empty() || rest.len() == 128 && rest.starts_with(b"TAG");
         let is_frame = FrameHeader::parse(rest, Some(&self.info)).is_ok();
+        let at_end = at_end || self.input.at_next_file();
         if at_end || complete && self.info.total_samples.is_some() && !is_frame {
             self.state = State::Finished;
             if complete {
@@ -297,7 +307,7 @@ impl<R: Read + Seek> FlacReader<R> {
         // In a container, these are positions in the whole file.
         let mut low =
             self.input.container.as_ref().map_or(self.audio_start, Container::audio_start);
-        let mut high = self.input.end()?.max(low);
+        let mut high = self.end()?.max(low);
         for offset in self.seek_table_hints(sample).into_iter().flatten() {
             // Only a hint: what is really there decides.
             let position = self.audio_start.saturating_add(offset);
@@ -331,6 +341,57 @@ impl<R: Read + Seek> FlacReader<R> {
         Ok(self.frame.first_sample)
     }
 
+    /// Distance of the stream's end from the start of the input. With several
+    /// FLAC files in one, that is not the end of the input, and a search would
+    /// get lost among frames that are numbered from 0 again.
+    fn end(&mut self) -> Result<u64> {
+        let end = self.input.end()?;
+        if self.input.container.is_some() {
+            return Ok(end);
+        }
+        if self.next_start.is_none() {
+            // Reading everything takes time in a large file.
+            self.next_start = if self.is_alone(end)? {
+                Some(u64::MAX)
+            } else {
+                self.input.seek_to(self.audio_start, end)?;
+                Some(if self.input.find_next_file()? { self.input.position() } else { u64::MAX })
+            };
+        }
+        Ok(end.min(self.next_start.unwrap_or(u64::MAX)))
+    }
+
+    /// Whether everything up to `end` clearly belongs to this stream, judging
+    /// by a few places. If not, that need not mean anything.
+    fn is_alone(&mut self, end: u64) -> Result<bool> {
+        let len = end.saturating_sub(self.audio_start);
+        let Some(total) = self.info.total_samples.filter(|_| len > 1 << 20) else {
+            return Ok(false);
+        };
+        // The last frame has to be the last one of this stream. If another
+        // stream has the same length, the numbers go down somewhere.
+        let mut last = 0;
+        for part in 1..8 {
+            match self.frame_after(self.audio_start + len / 8 * part, end)? {
+                Some((_, sample)) if sample > last => last = sample,
+                _ => return Ok(false),
+            }
+        }
+        let tail = CHUNK.max(2 * self.info.max_frame_size as usize) as u64;
+        self.input.seek_to(end - tail.min(len), end)?;
+        self.state = State::Lost;
+        self.next_sample = 0;
+        loop {
+            match self.advance() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(Error::Io(e)) => return Err(Error::Io(e)),
+                Err(_) => return Ok(false),
+            }
+        }
+        Ok(self.next_sample == total && !self.input.find_next_file()?)
+    }
+
     /// Offsets of the seek points around a sample.
     fn seek_table_hints(&self, sample: u64) -> [Option<u64>; 2] {
         // The offsets do not count what a container adds.
@@ -349,24 +410,27 @@ impl<R: Read + Seek> FlacReader<R> {
     /// Looks at the first frame after `middle`, which lies between `low` and
     /// `high`, and moves one of these there.
     fn narrow(&mut self, middle: u64, sample: u64, low: &mut u64, high: &mut u64) -> Result<()> {
-        if !self.input.seek_to(middle, *high)? {
-            *high = middle;
-            return Ok(());
-        }
-        let start = self.input.container.as_ref().map(Container::sync_point);
-        let limit = *high - middle;
-        let info = Some(&self.info);
-        let found = find_frame(&mut self.input, info, &mut self.frame, &mut self.wide, limit)?;
-        if let Some((header, len)) = &found {
-            self.numbering.settle(&mut self.input, &self.info, header, *len)?;
-        }
-        match found {
-            Some((header, _)) if self.numbering.first_sample(&header) <= sample => {
-                *low = start.unwrap_or(self.input.position());
-            }
+        match self.frame_after(middle, *high)? {
+            Some((start, first)) if first <= sample => *low = start,
             _ => *high = middle,
         }
         Ok(())
+    }
+
+    /// Finds the first intact frame after `position` and before `end`. Returns
+    /// where to start reading for it, and the number of its first sample.
+    fn frame_after(&mut self, position: u64, end: u64) -> Result<Option<(u64, u64)>> {
+        if !self.input.seek_to(position, end)? {
+            return Ok(None);
+        }
+        let start = self.input.container.as_ref().map(Container::sync_point);
+        let info = Some(&self.info);
+        let limit = end - position;
+        let found = find_frame(&mut self.input, info, &mut self.frame, &mut self.wide, limit)?;
+        let Some((header, len)) = found else { return Ok(None) };
+        self.numbering.settle(&mut self.input, &self.info, &header, len)?;
+        let start = start.unwrap_or(self.input.position());
+        Ok(Some((start, self.numbering.first_sample(&header))))
     }
 }
 
@@ -476,7 +540,8 @@ fn detect_numbering<R: Read>(
 }
 
 /// Moves the input to the next intact frame and decodes it, without going past
-/// it. Gives up when the frame would start `limit` bytes away or later.
+/// it. Gives up when the frame would start `limit` bytes away or later, or in
+/// front of another FLAC file if this one is known.
 fn find_frame<R: Read>(
     input: &mut Input<R>,
     info: Option<&StreamInfo>,
@@ -491,7 +556,8 @@ fn find_frame<R: Read>(
             return Ok(None);
         }
         let data = input.available();
-        let candidate = data.windows(2).position(|w| w[0] == 0xFF && w[1] & 0xFE == 0xF8);
+        let candidate =
+            data.windows(2).position(|w| w[0] == 0xFF && w[1] & 0xFE == 0xF8 || w == b"fL");
         let Some(skip) = candidate else {
             // The last byte may be the first half of a sync code.
             let skip = data.len() - 1;
@@ -501,6 +567,14 @@ fn find_frame<R: Read>(
         input.skip(skip);
         if input.position() >= end {
             return Ok(None);
+        }
+        if input.available()[0] == b'f' {
+            input.fill(FILE_START.len())?;
+            if info.is_some() && input.at_next_file() {
+                return Ok(None);
+            }
+            input.skip(1);
+            continue;
         }
         match input.decode(info, frame, wide) {
             Ok(found) => return Ok(Some(found)),
@@ -586,10 +660,41 @@ impl<R: Read> Input<R> {
     }
 
     fn next_stream(&mut self) -> Result<Option<Blocks>> {
-        let Some(container) = &mut self.container else { return Ok(None) };
+        let Some(container) = &mut self.container else {
+            if !self.find_next_file()? {
+                return Ok(None);
+            }
+            self.skip(4);
+            let mut blocks = read_blocks(self)?;
+            self.put_back(&std::mem::take(&mut blocks.rest));
+            return Ok(Some(blocks));
+        };
         let blocks = container.open_next(&mut self.inner)?;
         self.clear_buffer();
         Ok(blocks)
+    }
+
+    /// Whether another FLAC file starts here, given that the buffer holds
+    /// enough. In a container, only that can tell where streams start.
+    fn at_next_file(&self) -> bool {
+        let Some(start) = self.available().first_chunk::<8>() else { return false };
+        let mut start = *start;
+        start[4] &= 0x7F;
+        self.container.is_none() && start == FILE_START
+    }
+
+    /// Moves to the next FLAC file that was joined to this one, or to the end.
+    fn find_next_file(&mut self) -> Result<bool> {
+        while self.fill(FILE_START.len())?.len() >= FILE_START.len() {
+            if self.at_next_file() {
+                return Ok(true);
+            }
+            let data = self.available();
+            let skip = data[1..].iter().position(|&b| b == b'f').map_or(data.len(), |i| i + 1);
+            self.skip(skip);
+        }
+        self.skip(self.available().len());
+        Ok(false)
     }
 
     fn clear_buffer(&mut self) {

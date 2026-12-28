@@ -2,6 +2,12 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- `FlacReader::next_stream` also finds the next one of several FLAC files that
+  were joined end to end. Before, everything after the first was left out without
+  an error, and seeking could end up in the wrong file.
+
 ## 1.0.0
 
 The first release.
