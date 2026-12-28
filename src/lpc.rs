@@ -53,15 +53,18 @@ fn autocorrelation(
     windowed.clear();
     windowed.resize(MAX_ORDER, 0.0);
     windowed.extend(samples.iter().zip(window).map(|(&s, w)| f64::from(s) * w));
+    // Where the window is zero there is nothing to add up.
+    let used = window.iter().rposition(|&w| w != 0.0).map_or(0, |last| last + 1);
+    let unused = window.iter().position(|&w| w != 0.0).unwrap_or(0).min(used);
+    let newest = &windowed[MAX_ORDER + unused..MAX_ORDER + used];
     // Lags are computed in groups of four, a size that suits vector units.
     let mut sums = [0.0; MAX_ORDER + 4];
     for (group, sums) in sums.chunks_exact_mut(4).enumerate().take(max_lag / 4 + 1) {
         let mut acc = [0.0; 4];
-        let newest = &windowed[MAX_ORDER..];
         // For lags `4 * group` to `4 * group + 3`, oldest first.
         let start = (MAX_ORDER).checked_sub(4 * group + 3);
         if let Some(start) = start {
-            for (s, past) in newest.iter().zip(windowed[start..].windows(4)) {
+            for (s, past) in newest.iter().zip(windowed[start + unused..].windows(4)) {
                 for (a, p) in acc.iter_mut().zip(past) {
                     *a += s * p;
                 }
@@ -69,7 +72,7 @@ fn autocorrelation(
             acc.reverse();
         } else {
             // Only lag 32 is left.
-            acc[0] = newest.iter().zip(&windowed[..]).map(|(a, b)| a * b).sum();
+            acc[0] = newest.iter().zip(&windowed[unused..]).map(|(a, b)| a * b).sum();
         }
         sums.copy_from_slice(&acc);
     }

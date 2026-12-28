@@ -1,6 +1,6 @@
 //! Decodes a FLAC file and encodes it again, keeping its metadata.
 //!
-//! `cargo run --release --example reencode -- input.flac output.flac [fast|balanced|smallest]`
+//! `cargo run --release --example reencode -- input.flac output.flac [fast|balanced|smallest] [threads]`
 
 use std::fs::File;
 use std::time::Instant;
@@ -8,7 +8,7 @@ use std::time::Instant;
 use flac_tracer::{AudioFormat, EncoderOptions, FlacReader, FlacWriter, Metadata};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: reencode input.flac output.flac [fast|balanced|smallest]";
+    const USAGE: &str = "usage: reencode input.flac output.flac [fast|balanced|smallest] [threads]";
     let mut args = std::env::args_os().skip(1);
     let input = args.next().ok_or(USAGE)?;
     let output = args.next().ok_or(USAGE)?;
@@ -17,6 +17,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Some("fast")) => EncoderOptions::FAST,
         Some(Some("smallest")) => EncoderOptions::SMALLEST,
         _ => return Err(USAGE.into()),
+    };
+
+    let threads = match args.next() {
+        None => 1,
+        Some(n) => n.to_str().and_then(|n| n.parse().ok()).ok_or(USAGE)?,
     };
 
     let start = Instant::now();
@@ -31,7 +36,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut metadata = reader.metadata().to_vec();
     metadata.retain(|m| !matches!(m, Metadata::SeekTable(_)));
 
-    let mut writer = FlacWriter::new(File::create_new(output)?, format, options, &metadata)?;
+    let writer = FlacWriter::new(File::create_new(output)?, format, options, &metadata)?;
+    let mut writer = writer.with_threads(threads);
     let mut samples = 0;
     while let Some(frame) = reader.next_frame()? {
         if (frame.sample_rate(), frame.bits_per_sample())

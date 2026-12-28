@@ -168,3 +168,33 @@ fn floating_point_output() {
     reader.next_frame().unwrap().unwrap().append_interleaved_f32(&mut out);
     assert_eq!(out, [0.0, 0.5, -1.0, 32767.0 / 32768.0]);
 }
+
+#[test]
+fn threads_do_not_change_the_output() {
+    let format = format(2, 16);
+    // Whole batches, a part of one, and an incomplete last block.
+    for len in [0, 100, 192, 192 * 16, 192 * 40, 192 * 53 + 7] {
+        let samples = music(2, 16, len);
+        let options = EncoderOptions { block_size: 192, ..EncoderOptions::SMALLEST };
+        let expected = encode(format, options, &samples).unwrap();
+        for threads in [0, 1, 2, 3, 8] {
+            let output = Cursor::new(Vec::new());
+            let writer = FlacWriter::new(output, format, options, &[]).unwrap();
+            let mut writer = writer.with_threads(threads);
+            for part in samples.chunks(1000) {
+                writer.write_interleaved(part).unwrap();
+            }
+            let file = writer.finish().unwrap().into_inner();
+            assert!(file == expected, "{len} samples, {threads} threads");
+        }
+
+        // Changing the number on the way is fine too.
+        let output = Cursor::new(Vec::new());
+        let mut writer = FlacWriter::new(output, format, options, &[]).unwrap();
+        for (i, part) in samples.chunks(1000).enumerate() {
+            writer = writer.with_threads([4, 1, 2][i % 3]);
+            writer.write_interleaved(part).unwrap();
+        }
+        assert!(writer.finish().unwrap().into_inner() == expected, "{len} samples");
+    }
+}

@@ -51,7 +51,8 @@ writer.finish()?;
 ```
 
 There are three presets: `FAST`, `BALANCED` (the default) and `SMALLEST`. The
-audio is the same with each of them.
+audio is the same with each of them. `with_threads` makes the writer use several
+processor cores for the same output.
 
 ## Not supported
 
@@ -76,7 +77,7 @@ Two small programs help with trying things out:
 
 ```
 cargo run --release --example decode -- input.flac [output.raw]
-cargo run --release --example reencode -- input.flac output.flac [fast|balanced|smallest]
+cargo run --release --example reencode -- input.flac output.flac [fast|balanced|smallest] [threads]
 ```
 
 ## License

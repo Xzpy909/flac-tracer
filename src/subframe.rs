@@ -1,5 +1,7 @@
 //! Encoding of one channel of a frame.
 
+use std::ops::Sub;
+
 use crate::bits::BitWriter;
 use crate::lpc::{self, Predictor};
 use crate::rice::{self, RicePlan};
@@ -130,27 +132,32 @@ impl Subframe {
 fn fixed_residual(samples: &[i32], bits: u32) -> Option<(usize, Vec<i32>)> {
     // Each order is the difference of neighbors in the one below. The
     // differences can grow by a bit each time.
-    let max_order = 4.min(samples.len() - 1);
-    let mut sums = [0u64; 5];
-    let mut last = [0i64; 5];
-    for (i, &s) in samples.iter().enumerate() {
-        let mut value = i64::from(s);
-        for (order, last) in last.iter_mut().enumerate() {
-            let difference = value - *last;
-            *last = value;
-            // Before that, `last` is not filled with real values yet.
-            if i >= 4 {
-                sums[order] += value.unsigned_abs();
-            }
-            value = difference;
-        }
+    if bits + 4 < 32 {
+        return smallest_difference(samples.to_vec(), |r| r.unsigned_abs().into());
     }
-    let order = (0..=max_order).min_by_key(|&order| sums[order])?;
-
-    let mut residual: Vec<i64> = samples.iter().map(|&s| s.into()).collect();
-    for _ in 0..order {
-        residual = residual.windows(2).map(|w| w[1] - w[0]).collect();
-    }
-    let fits = bits + (order as u32) < 32 || residual.iter().all(|r| r.unsigned_abs() < 1 << 31);
+    let samples = samples.iter().map(|&s| i64::from(s)).collect();
+    let (order, residual) = smallest_difference(samples, |r| r.unsigned_abs())?;
+    let fits = residual.iter().all(|r| r.unsigned_abs() < 1 << 31);
     fits.then(|| (order, residual.iter().map(|&r| r as i32).collect()))
+}
+
+/// Takes the difference of neighbors up to four times. Returns how often was
+/// best, and the result.
+fn smallest_difference<T: Copy + Sub<Output = T>>(
+    samples: Vec<T>,
+    size: impl Fn(T) -> u64,
+) -> Option<(usize, Vec<T>)> {
+    let max_order = 4.min(samples.len().checked_sub(1)?);
+    let mut best = (u64::MAX, 0, Vec::new());
+    let mut current = samples;
+    for order in 0..=max_order {
+        let next = current.windows(2).map(|w| w[1] - w[0]).collect();
+        // The first four samples do not count, as not all orders have them.
+        let sum = current.iter().skip(4 - order).map(|&r| size(r)).sum();
+        if sum < best.0 {
+            best = (sum, order, current);
+        }
+        current = next;
+    }
+    Some((best.1, best.2))
 }

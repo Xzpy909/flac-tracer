@@ -77,19 +77,27 @@ fn compress(state: &mut [u32; 4], block: &[u8]) {
         *w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     }
     let [mut a, mut b, mut c, mut d] = *state;
-    for i in 0..64 {
-        let (mix, g) = match i / 16 {
-            0 => ((b & c) | (!b & d), i),
-            1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-            2 => (b ^ c ^ d, (3 * i + 5) % 16),
-            _ => (c ^ (b | !d), (7 * i) % 16),
+    macro_rules! round {
+        ($n:literal, $mix:expr, $index:expr) => {
+            for i in 0..4 {
+                for j in 0..4 {
+                    let at = 4 * i + j;
+                    let sum = a
+                        .wrapping_add(words[$index(at) % 16])
+                        .wrapping_add(SINES[16 * $n + at])
+                        .wrapping_add($mix(b, c, d));
+                    a = d;
+                    d = c;
+                    c = b;
+                    b = b.wrapping_add(sum.rotate_left(SHIFTS[$n][j]));
+                }
+            }
         };
-        let sum = a.wrapping_add(mix).wrapping_add(SINES[i]).wrapping_add(words[g]);
-        a = d;
-        d = c;
-        c = b;
-        b = b.wrapping_add(sum.rotate_left(SHIFTS[i / 16][i % 4]));
     }
+    round!(0, |b: u32, c: u32, d: u32| d ^ (b & (c ^ d)), |i: usize| i);
+    round!(1, |b: u32, c: u32, d: u32| (d & b).wrapping_add(!d & c), |i: usize| 5 * i + 1);
+    round!(2, |b: u32, c: u32, d: u32| b ^ c ^ d, |i: usize| 3 * i + 5);
+    round!(3, |b: u32, c: u32, d: u32| c ^ (b | !d), |i: usize| 7 * i);
     for (s, v) in state.iter_mut().zip([a, b, c, d]) {
         *s = s.wrapping_add(v);
     }
