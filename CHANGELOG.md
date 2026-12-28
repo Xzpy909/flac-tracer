@@ -16,6 +16,14 @@ Versions follow [Semantic Versioning](https://semver.org).
 - In MP4 files that were cut without encoding, the audio that was cut off is no
   longer decoded, and positions start at 0.
 - `EncoderOptions::seek_points` makes the encoder write a seek table.
+- `FlacWriter::with_length` stores the length of the audio in files and streams
+  that cannot be changed later.
+- `FlacReader::speakers` and `Speaker` tell which channel is for which speaker,
+  and `VorbisComment::set_speakers` stores unusual layouts.
+- Stereo with 32 bits is encoded smaller.
+- Live streams are decoded with less delay, above all when they are silent.
+- Tags in the APE and ID3v2 formats behind a file without a stored length are no
+  longer reported as damage.
 - Metadata that breaks the rules of the format is now refused with an error:
   several blocks of tags or seek tables, seek tables that are not sorted, tags
   without a valid name, and inconsistent cue sheets. This can affect programs

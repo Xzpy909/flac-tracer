@@ -272,3 +272,39 @@ fn variable_blocks() {
         assert!(decoded[..] == samples[2 * target..][..decoded.len()], "{target}");
     }
 }
+
+#[test]
+fn stereo_with_32_bits() {
+    // Channels with much in common, and some whose difference has 33 bits.
+    let mono = music(1, 32, 20_000);
+    let similar: Vec<i32> = mono.iter().flat_map(|&s| [s, s / 8 * 7]).collect();
+    let opposite: Vec<i32> = mono.iter().flat_map(|&s| [s, !s]).collect();
+    for options in PRESETS {
+        let single = check(format(1, 32), options, &mono);
+        assert!(check(format(2, 32), options, &similar) < single * 2 * 95 / 100);
+        check(format(2, 32), options, &opposite);
+    }
+    let edges = [i32::MIN, i32::MAX, 0, -1, 1, i32::MIN + 1];
+    let mut random = Random(9);
+    let signal: Vec<_> = (0..20_000).map(|_| edges[random.below(6)]).collect();
+    check(format(2, 32), EncoderOptions::SMALLEST, &signal);
+}
+
+#[test]
+fn length_known_in_advance() {
+    let samples = music(2, 16, 10_000);
+    let encode = |length| {
+        let options = EncoderOptions::FAST;
+        let mut writer =
+            FlacWriter::with_length(Vec::new(), format(2, 16), options, &[], length).unwrap();
+        writer.write_interleaved(&samples).unwrap();
+        writer
+    };
+    let file = encode(10_000).finish_without_seeking().unwrap();
+    let (decoded, reader) = decode(&file[..]);
+    assert!(decoded == samples);
+    assert_eq!(reader.stream_info().total_samples, Some(10_000));
+    for wrong in [0, 9999, 10_001] {
+        assert!(encode(wrong).finish_without_seeking().is_err());
+    }
+}
