@@ -15,6 +15,7 @@ mod lpc;
 mod matroska;
 mod md5;
 mod metadata;
+mod mp4;
 mod ogg;
 mod reader;
 mod rice;

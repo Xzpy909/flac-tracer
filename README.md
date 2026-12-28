@@ -14,7 +14,7 @@ dependencies and no unsafe code.
 ## Decoding
 
 ```rust
-let mut reader = flac_tracer::FlacReader::new(std::fs::File::open("whiplash.flac")?)?;
+let mut reader = flac_tracer::FlacReader::new_seekable(std::fs::File::open("whiplash.flac")?)?;
 println!("{:?}", reader.stream_info());
 reader.seek(44100)?;
 let mut samples = Vec::new();
@@ -28,9 +28,12 @@ while let Some(frame) = reader.next_frame()? {
 - Tags, pictures, cue sheets and all other metadata.
 - The MD5 checksum in the file is compared with the decoded audio.
 - After damage, decoding continues with the next intact frame.
-- FLAC in Ogg and Matroska (MKV) files is read the same way. `next_stream` goes
-  on to the next stream in files that hold several one after the other, as
+- FLAC in Ogg, Matroska (MKV) and MP4 files is read the same way. `next_stream`
+  goes on to the next stream in files that hold several one after the other, as
   internet radio does.
+- `FlacReader::new` reads from anything, also from a network connection.
+  `new_seekable` is for files. Many MP4 files need it, because their index is at
+  the end.
 
 `FrameDecoder` decodes single frames, for programs that read another kind of
 container by themselves.
@@ -52,11 +55,11 @@ audio is the same with each of them.
 
 ## Not supported
 
-- FLAC inside MP4.
-- Writing Ogg or Matroska files, and choosing among several FLAC tracks that
+- Writing Ogg, Matroska or MP4 files, and choosing among several FLAC tracks that
   play at the same time in one. The first is used.
-- In Matroska, tags that are not part of the FLAC track, and tracks that are
-  compressed once more with zlib or encrypted.
+- In Matroska and MP4, tags that are not part of the FLAC track, and encrypted
+  tracks. In Matroska also tracks that are compressed once more with zlib.
+- Edit lists in MP4, which can hide some of the audio. All of it is decoded.
 - The encoder does not write seek tables by itself, always uses blocks of one
   size, and stores 32-bit stereo without combining the channels.
 

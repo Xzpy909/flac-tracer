@@ -84,18 +84,32 @@ impl<R: Read> FlacReader<R> {
     /// metadata, such as recordings of a broadcast; the properties of the
     /// first frame are then reported as those of the stream.
     ///
-    /// In an Ogg or Matroska file, this reads the first FLAC stream. Go on with
-    /// [`next_stream`](Self::next_stream) if there may be more.
+    /// In an Ogg, Matroska or MP4 file, this reads the first FLAC stream. Go on
+    /// with [`next_stream`](Self::next_stream) if there may be more. Many MP4
+    /// files only work with [`new_seekable`](Self::new_seekable).
     pub fn new(input: R) -> Result<Self> {
         let mut input = Input::new(input);
         skip_id3v2(&mut input)?;
+        let blocks = match input.detect_container()? {
+            Some(mut container) => {
+                let blocks = container.open(&mut input.inner)?;
+                input.container = Some(container);
+                Some(blocks)
+            }
+            None => None,
+        };
+        Self::start(input, blocks)
+    }
+
+    /// Reads the metadata, unless it was found in a container already, and
+    /// decodes the first frame.
+    fn start(mut input: Input<R>, blocks: Option<Blocks>) -> Result<Self> {
         let mut info = None;
         let mut metadata = Vec::new();
-        let is_native = input.fill(4)?.starts_with(b"fLaC");
-        if let Some(blocks) = input.open_container()? {
+        if let Some(blocks) = blocks {
             info = blocks.info;
             metadata = blocks.others;
-        } else if is_native {
+        } else if input.fill(4)?.starts_with(b"fLaC") {
             input.skip(4);
             let blocks = read_blocks(&mut input)?;
             input.put_back(&blocks.rest);
@@ -128,7 +142,8 @@ impl<R: Read> FlacReader<R> {
     /// properties, the metadata and the checksum are then those of the new
     /// stream, and its first sample is number 0 again.
     ///
-    /// Returns `false` if there is none, which is always so without a container.
+    /// Returns `false` if there is none, which is always so in MP4 and
+    /// without a container.
     /// Nothing is left to decode then.
     pub fn next_stream(&mut self) -> Result<bool> {
         self.state = State::Finished;
@@ -247,6 +262,23 @@ impl<R: Read> FlacReader<R> {
 }
 
 impl<R: Read + Seek> FlacReader<R> {
+    /// Does the same as [`new`](Self::new), but can also read MP4 files that
+    /// have their index at the end, as most have. Use this for files.
+    pub fn new_seekable(input: R) -> Result<Self> {
+        let mut input = Input::new(input);
+        skip_id3v2(&mut input)?;
+        let origin = input.origin()?;
+        let blocks = match input.detect_container()? {
+            Some(mut container) => {
+                let blocks = container.open_seekable(&mut input.inner, origin)?;
+                input.container = Some(container);
+                Some(blocks)
+            }
+            None => None,
+        };
+        Self::start(input, blocks)
+    }
+
     /// Moves to a sample, counted per channel. The next frame starts exactly
     /// there, so it is usually shorter than others.
     ///
@@ -537,15 +569,14 @@ impl<R: Read> Input<R> {
         Ok(self.available())
     }
 
-    /// If the input is a container, reads it up to the start of the audio.
-    fn open_container(&mut self) -> Result<Option<Blocks>> {
-        let Some(mut container) = Container::detect(self.available(), self.position) else {
-            return Ok(None);
-        };
-        self.clear_buffer();
-        let blocks = container.open(&mut self.inner)?;
-        self.container = Some(container);
-        Ok(Some(blocks))
+    /// If the input is a container, hands over what was read of it.
+    fn detect_container(&mut self) -> Result<Option<Container>> {
+        self.fill(8)?;
+        let container = Container::detect(self.available(), self.position);
+        if container.is_some() {
+            self.clear_buffer();
+        }
+        Ok(container)
     }
 
     fn next_stream(&mut self) -> Result<Option<Blocks>> {
@@ -612,6 +643,8 @@ impl<R: Read + Seek> Input<R> {
     /// place where reading can start, and returns false if none starts before `end`.
     fn seek_to(&mut self, position: u64, end: u64) -> Result<bool> {
         let origin = self.origin()?;
+        let located = self.container.as_ref().map(|c| c.locate(position, end));
+        let Some(position) = located.unwrap_or(Some(position)) else { return Ok(false) };
         self.inner.seek(SeekFrom::Start(origin + position))?;
         self.clear_buffer();
         self.position = position;

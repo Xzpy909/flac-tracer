@@ -1,10 +1,11 @@
 //! What the readers of the different containers have in common.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 
 use crate::error::Result;
 use crate::matroska::Matroska;
 use crate::metadata::Blocks;
+use crate::mp4::Mp4;
 use crate::ogg::Ogg;
 
 /// How much is read from the input at once.
@@ -15,6 +16,7 @@ const CHUNK: usize = 1 << 16;
 pub(crate) enum Container {
     Ogg(Ogg),
     Matroska(Matroska),
+    Mp4(Mp4),
 }
 
 /// Calls a method of whichever container it is.
@@ -23,6 +25,7 @@ macro_rules! forward {
         match $self {
             Container::Ogg($container) => $call,
             Container::Matroska($container) => $call,
+            Container::Mp4($container) => $call,
         }
     };
 }
@@ -35,6 +38,7 @@ impl Container {
         match raw.first_chunk::<4>()? {
             b"OggS" => Some(Container::Ogg(Ogg::new(input()))),
             b"\x1A\x45\xDF\xA3" => Some(Container::Matroska(Matroska::new(input()))),
+            _ if Mp4::detect(raw) => Some(Container::Mp4(Mp4::new(input()))),
             _ => None,
         }
     }
@@ -44,9 +48,27 @@ impl Container {
         forward!(self, c => c.open(input))
     }
 
+    /// The same for an input that can seek. `origin` is where positions start
+    /// to count in it.
+    pub(crate) fn open_seekable(
+        &mut self,
+        input: &mut (impl Read + Seek),
+        origin: u64,
+    ) -> Result<Blocks> {
+        match self {
+            Container::Mp4(mp4) => mp4.open_seekable(input, origin),
+            _ => self.open(input),
+        }
+    }
+
     /// Goes to the next FLAC stream that starts after the current one.
     pub(crate) fn open_next(&mut self, input: &mut impl Read) -> Result<Option<Blocks>> {
-        forward!(self, c => c.open_next(input))
+        match self {
+            Container::Ogg(ogg) => ogg.open_next(input),
+            Container::Matroska(matroska) => matroska.open_next(input),
+            // There is nothing like that.
+            Container::Mp4(_) => Ok(None),
+        }
     }
 
     /// Reads frames, one right after the other. Where something is missing,
@@ -54,6 +76,15 @@ impl Container {
     /// shows up as damage.
     pub(crate) fn read(&mut self, input: &mut impl Read, out: &mut [u8]) -> io::Result<usize> {
         forward!(self, c => c.read(input, out))
+    }
+
+    /// Where the input should be moved to before `sync` is called with these
+    /// positions. Returns `None` if that would find nothing.
+    pub(crate) fn locate(&self, position: u64, end: u64) -> Option<u64> {
+        match self {
+            Container::Mp4(mp4) => mp4.locate(position, end),
+            _ => Some(position),
+        }
     }
 
     /// Goes on at the first place where reading can start, after the input was
@@ -80,7 +111,7 @@ impl Container {
     /// Where the stream ends, if that is known.
     pub(crate) fn end(&self) -> Option<u64> {
         match self {
-            Container::Ogg(_) => None,
+            Container::Ogg(_) | Container::Mp4(_) => None,
             Container::Matroska(m) => m.end(),
         }
     }
