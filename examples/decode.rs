@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = args.next().map(File::create).transpose()?.map(BufWriter::new);
 
     let start = Instant::now();
-    let mut reader = FlacReader::new(File::open(input)?)?;
+    let mut reader = FlacReader::new_seekable(File::open(input)?)?;
     let mut interleaved = Vec::new();
     let mut seconds = 0.0;
     let mut errors = 0;

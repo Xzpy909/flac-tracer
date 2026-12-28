@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let start = Instant::now();
-    let mut reader = FlacReader::new(File::open(input)?)?;
+    let mut reader = FlacReader::new_seekable(File::open(input)?)?;
     let info = reader.stream_info();
     let format = AudioFormat {
         sample_rate: info.sample_rate,
