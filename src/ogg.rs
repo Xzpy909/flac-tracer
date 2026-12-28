@@ -184,7 +184,7 @@ impl Ogg {
         if self.gap {
             self.body.insert(self.body_start, 0);
         }
-        Ok(Blocks { info: Some(info), others, rest: Vec::new() })
+        Ok(Blocks { info: Some(info), others, rest: Vec::new(), range: None })
     }
 
     /// Returns the next packet unless it is a frame.

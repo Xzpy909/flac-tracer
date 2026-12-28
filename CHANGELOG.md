@@ -8,6 +8,13 @@ Versions follow [Semantic Versioning](https://semver.org).
   encoding the audio again. `replace_metadata` and `copy_with_metadata` do the
   same for other sources. `VorbisComment` has `find_or_add`, `set`, `add` and
   `remove`.
+- `FlacReader::tracks` and `select_track` choose among several FLAC tracks in
+  Matroska and MP4 files. If the first one cannot be decoded, the next one that
+  can is read.
+- Cover pictures that Matroska and MP4 files keep outside of the FLAC track are
+  part of `FlacReader::metadata`.
+- In MP4 files that were cut without encoding, the audio that was cut off is no
+  longer decoded, and positions start at 0.
 - `EncoderOptions::seek_points` makes the encoder write a seek table.
 - Metadata that breaks the rules of the format is now refused with an error:
   several blocks of tags or seek tables, seek tables that are not sorted, tags

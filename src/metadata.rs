@@ -505,12 +505,50 @@ pub(crate) struct Blocks {
     pub(crate) others: Vec<Metadata>,
     /// Bytes that were read but turned out not to be metadata.
     pub(crate) rest: Vec<u8>,
+    /// What a container wants to be played.
+    pub(crate) range: Option<Range>,
+}
+
+/// The part of a stream that a container wants to be played, in samples since
+/// the start of its first frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Range {
+    pub(crate) start: u64,
+    /// `None` for everything up to the end.
+    pub(crate) end: Option<u64>,
+    /// How far off `end` may be.
+    pub(crate) tolerance: u64,
+    /// Length of all frames together, if known. Not always exact.
+    pub(crate) available: Option<u64>,
+}
+
+impl Blocks {
+    /// Adds pictures from a container, unless the FLAC stream has its own.
+    pub(crate) fn add_pictures(&mut self, pictures: Vec<Picture>) {
+        if !self.others.iter().any(|m| matches!(m, Metadata::Picture(_))) {
+            self.others.extend(pictures.into_iter().map(Metadata::Picture));
+        }
+    }
+}
+
+/// Media type of a picture, by the way it starts.
+pub(crate) fn picture_type(data: &[u8]) -> Option<&'static str> {
+    const STARTS: [(&[u8], &str); 4] = [
+        (b"\xFF\xD8\xFF", "image/jpeg"),
+        (b"\x89PNG", "image/png"),
+        (b"GIF8", "image/gif"),
+        (b"BM", "image/bmp"),
+    ];
+    if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        return Some("image/webp");
+    }
+    STARTS.iter().find(|s| data.starts_with(s.0)).map(|s| s.1)
 }
 
 /// Reads all metadata blocks after the `fLaC` marker. STREAMINFO should be the
 /// first one, but its place makes no difference here.
 pub(crate) fn read_blocks(input: &mut impl Read) -> Result<Blocks> {
-    let mut blocks = Blocks { info: None, others: Vec::new(), rest: Vec::new() };
+    let mut blocks = Blocks { info: None, others: Vec::new(), rest: Vec::new(), range: None };
     loop {
         let Block { block_type, last, data } = match read_block(input)? {
             Ok(block) => block,
@@ -643,7 +681,7 @@ fn check_cue_sheet(sheet: &CueSheet) -> Result<()> {
 /// marker may be missing, and the mark of the last block does not matter.
 pub(crate) fn parse_header(data: &[u8]) -> Result<Blocks> {
     let mut f = Fields(data.strip_prefix(b"fLaC").unwrap_or(data));
-    let mut blocks = Blocks { info: None, others: Vec::new(), rest: Vec::new() };
+    let mut blocks = Blocks { info: None, others: Vec::new(), rest: Vec::new(), range: None };
     while !f.0.is_empty() {
         let block_type = f.u8()? & 0x7F;
         let len = f.u24()?;

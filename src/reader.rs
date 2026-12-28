@@ -2,11 +2,11 @@
 
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
-use crate::container::Container;
+use crate::container::{Container, Track, Tracks};
 use crate::error::{Error, Result};
 use crate::frame::{decode_frame, Frame, FrameHeader, MAX_HEADER_LEN};
 use crate::md5::Md5;
-use crate::metadata::{read_blocks, Blocks, Metadata, StreamInfo};
+use crate::metadata::{read_blocks, Blocks, Metadata, Range, StreamInfo};
 
 /// How much is read from the input at once, at least.
 const CHUNK: usize = 1 << 16;
@@ -60,6 +60,51 @@ pub struct FlacReader<R> {
     pending: bool,
     /// Checksum of the audio so far, while it is complete.
     md5: Option<Md5>,
+    /// The part to be played, if that is not everything.
+    window: Option<Window>,
+}
+
+/// A part of the stream. What is outside of it is decoded, but not handed out.
+/// Its first sample is number 0 for the user. Everywhere else in this file,
+/// samples have the numbers from the frame headers.
+#[derive(Clone, Copy, Debug)]
+struct Window {
+    start: u64,
+    end: Option<u64>,
+    /// About where the audio ends, if known.
+    available_end: Option<u64>,
+}
+
+impl Window {
+    /// Combines what the container says with the start of the first frame.
+    /// Returns `None` if that is simply everything.
+    fn new(range: Range, first: u64, info: &StreamInfo) -> Option<Self> {
+        let start = first.checked_add(range.start)?;
+        let total = info.total_samples;
+        let mut available_end = range.available.and_then(|a| first.checked_add(a));
+        // Cutting without encoding again leaves the old length in STREAMINFO.
+        let is_part = first > 0
+            || available_end
+                .zip(total)
+                .is_some_and(|(end, total)| end.saturating_add(info.max_block_size.into()) < total);
+        // The container may count the last frame as longer than it is.
+        if let Some(total) = total.filter(|&t| t > start) {
+            available_end = available_end.map(|end| end.min(total));
+        }
+        // The end is only rough. It counts if it clearly cuts something off.
+        let end = range
+            .end
+            .and_then(|e| first.checked_add(e))
+            .filter(|end| available_end.is_some_and(|a| end.saturating_add(range.tolerance) < a));
+        let window = Window { start, end, available_end };
+        (range.start > 0 || end.is_some() || is_part).then_some(window)
+    }
+
+    /// Number of samples in it.
+    fn len(&self, info: &StreamInfo) -> Option<u64> {
+        let end = self.end.or(self.available_end).or(info.total_samples);
+        end.map(|end| end.saturating_sub(self.start))
+    }
 }
 
 /// What the numbers in frame headers count.
@@ -113,9 +158,11 @@ impl<R: Read> FlacReader<R> {
     fn start(mut input: Input<R>, blocks: Option<Blocks>) -> Result<Self> {
         let mut info = None;
         let mut metadata = Vec::new();
+        let mut range = None;
         if let Some(blocks) = blocks {
             info = blocks.info;
             metadata = blocks.others;
+            range = blocks.range;
         } else if input.fill(4)?.starts_with(b"fLaC") {
             input.skip(4);
             let blocks = read_blocks(&mut input)?;
@@ -127,8 +174,8 @@ impl<R: Read> FlacReader<R> {
         let audio_start = input.position();
         let mut frame = Frame::default();
         let mut wide = Vec::new();
-        let (info, numbering) = begin(&mut input, info, &mut frame, &mut wide)?;
-        Ok(FlacReader {
+        let (info, numbering, first) = begin(&mut input, info, &mut frame, &mut wide)?;
+        let mut reader = FlacReader {
             audio_start,
             next_start: None,
             input,
@@ -141,7 +188,71 @@ impl<R: Read> FlacReader<R> {
             state: State::Synced,
             pending: false,
             md5: Some(Md5::new()),
-        })
+            window: None,
+        };
+        reader.set_window(range, first);
+        Ok(reader)
+    }
+
+    /// Goes to the start of a stream whose metadata was read from a container
+    /// or another FLAC file.
+    fn restart(&mut self, blocks: Blocks) -> Result<()> {
+        self.next_start = None;
+        self.audio_start = self.input.position();
+        let first;
+        (self.info, self.numbering, first) =
+            begin(&mut self.input, blocks.info, &mut self.frame, &mut self.wide)?;
+        self.metadata = blocks.others;
+        self.next_sample = 0;
+        self.state = State::Synced;
+        self.md5 = Some(Md5::new());
+        self.set_window(blocks.range, first);
+        Ok(())
+    }
+
+    /// Restricts the stream to what the container wants to be played, given
+    /// the number of its first sample.
+    fn set_window(&mut self, range: Option<Range>, first: Option<u64>) {
+        self.window =
+            range.zip(first).and_then(|(range, first)| Window::new(range, first, &self.info));
+        if let Some(window) = &self.window {
+            self.info.total_samples = window.len(&self.info);
+            // It belongs to all of the audio.
+            self.info.md5 = None;
+        }
+    }
+
+    /// Cuts off what does not belong to the window. Returns false if nothing is
+    /// left of the frame.
+    fn cut_frame(&mut self) -> bool {
+        let Some(Window { start, end, .. }) = self.window else { return true };
+        let (first, len) = (self.frame.first_sample, self.frame.len() as u64);
+        let skip = start.saturating_sub(first).min(len);
+        let keep = end.map_or(len, |end| end.saturating_sub(first).min(len));
+        if end.is_some_and(|end| first + len >= end) {
+            self.state = State::Finished;
+        }
+        if skip >= keep {
+            return false;
+        }
+        for channel in &mut self.frame.channels {
+            channel.truncate(keep as usize);
+            channel.drain(..skip as usize);
+        }
+        self.frame.first_sample = first + skip - start;
+        true
+    }
+
+    /// The FLAC tracks of a Matroska or MP4 file. It is empty for all other
+    /// files, which have only one. See [`select_track`](Self::select_track).
+    pub fn tracks(&self) -> &[Track] {
+        self.input.tracks().map_or(&[], |t| &t.list)
+    }
+
+    /// Which of the [`tracks`](Self::tracks) is being read, counted from 0. At
+    /// first, this is the first one that can be decoded.
+    pub fn current_track(&self) -> usize {
+        self.input.tracks().map_or(0, |t| t.current)
     }
 
     /// Goes to the next FLAC stream that comes after the current one, wherever
@@ -157,18 +268,15 @@ impl<R: Read> FlacReader<R> {
         self.pending = false;
         self.md5 = None;
         let Some(blocks) = self.input.next_stream()? else { return Ok(false) };
-        self.next_start = None;
-        self.audio_start = self.input.position();
-        (self.info, self.numbering) =
-            begin(&mut self.input, blocks.info, &mut self.frame, &mut self.wide)?;
-        self.metadata = blocks.others;
-        self.next_sample = 0;
-        self.state = State::Synced;
-        self.md5 = Some(Md5::new());
+        self.restart(blocks)?;
         Ok(true)
     }
 
     /// Properties of the stream. Frames may differ from it in rare files.
+    ///
+    /// An MP4 file may say that only a part of the audio is to be played. The
+    /// rest is left out then, and there is no checksum. The length is that of
+    /// the part, which some programs store with an error of up to one frame.
     pub fn stream_info(&self) -> &StreamInfo {
         &self.info
     }
@@ -190,11 +298,12 @@ impl<R: Read> FlacReader<R> {
     /// [`Frame::first_sample`] tells how much audio is missing. After
     /// [`Error::Io`], a new call tries the same again.
     pub fn next_frame(&mut self) -> Result<Option<&Frame>> {
-        match self.advance() {
-            Ok(true) => Ok(Some(&self.frame)),
-            Ok(false) => Ok(None),
-            Err(e) => Err(e),
+        while self.advance()? {
+            if self.cut_frame() {
+                return Ok(Some(&self.frame));
+            }
         }
+        Ok(None)
     }
 
     /// Turns the checksum over the decoded audio off or on again. Without it,
@@ -254,7 +363,13 @@ impl<R: Read> FlacReader<R> {
 
     /// Decides what an error where a frame should start means.
     fn handle_damage(&mut self, error: Error) -> Result<bool> {
-        let complete = self.info.total_samples.is_none_or(|n| self.next_sample >= n);
+        let complete = match &self.window {
+            // The container only knows the length roughly.
+            Some(window) => window.available_end.is_none_or(|end| {
+                self.next_sample.saturating_add(self.info.max_block_size.into()) >= end
+            }),
+            None => self.info.total_samples.is_none_or(|n| self.next_sample >= n),
+        };
         let rest = self.input.fill(129)?;
         // An ID3v1 tag takes up exactly the last 128 bytes.
         let at_end = rest.is_empty() || rest.len() == 128 && rest.starts_with(b"TAG");
@@ -282,17 +397,38 @@ impl<R: Read + Seek> FlacReader<R> {
     /// that [`next_stream`](Self::next_stream) finds. Use this for files.
     pub fn new_seekable(input: R) -> Result<Self> {
         let mut input = Input::new(input);
-        skip_id3v2(&mut input)?;
         let origin = input.origin()?;
-        let blocks = match input.detect_container()? {
-            Some(mut container) => {
-                let blocks = container.open_seekable(&mut input.inner, origin)?;
-                input.container = Some(container);
-                Some(blocks)
-            }
-            None => None,
-        };
+        let blocks = input.open_seekable(origin, None)?;
         Self::start(input, blocks)
+    }
+
+    /// Goes to the start of another one of the [`tracks`](Self::tracks), counted
+    /// from 0. The properties and the metadata are then those of that track.
+    ///
+    /// This starts again at the beginning of the file, in case
+    /// [`next_stream`](Self::next_stream) has moved on. After an error, nothing is
+    /// left to decode, but other tracks may still work.
+    pub fn select_track(&mut self, index: usize) -> Result<()> {
+        if index >= self.tracks().len() {
+            return Err(Error::Unsupported("number of the track"));
+        }
+        self.state = State::Finished;
+        self.pending = false;
+        self.md5 = None;
+        let origin = self.input.origin()?;
+        self.input.inner.seek(SeekFrom::Start(origin))?;
+        self.input.clear_buffer();
+        self.input.position = 0;
+        let old = self.input.container.take();
+        match self.input.open_seekable(origin, Some(index)) {
+            Ok(Some(blocks)) => self.restart(blocks),
+            Ok(None) => Err(Error::NotFlac),
+            Err(e) => {
+                // Keeps the list of tracks.
+                self.input.container = old;
+                Err(e)
+            }
+        }
     }
 
     /// Moves to a sample, counted per channel. The next frame starts exactly
@@ -301,6 +437,24 @@ impl<R: Read + Seek> FlacReader<R> {
     /// Returns the new position. It is later than asked for if the wanted part
     /// is damaged, and the end of the stream if `sample` lies behind that.
     pub fn seek(&mut self, sample: u64) -> Result<u64> {
+        let Some(Window { start, end, .. }) = self.window else { return self.seek_to(sample) };
+        let target = start.saturating_add(sample);
+        let position = match end {
+            Some(end) if target >= end => {
+                self.seek_to(end)?;
+                end
+            }
+            _ => self.seek_to(target)?,
+        };
+        if end.is_some_and(|end| position >= end) {
+            self.pending = false;
+            self.state = State::Finished;
+        }
+        Ok(end.map_or(position, |end| position.min(end)).saturating_sub(start))
+    }
+
+    /// Does the same with the numbers from the frame headers.
+    fn seek_to(&mut self, sample: u64) -> Result<u64> {
         self.md5 = None;
         self.pending = false;
         // The target is in or after the frame at `low`, and before `high`.
@@ -471,13 +625,13 @@ impl Numbering {
 }
 
 /// Decodes the first frame, to find out what is not known yet. The input stays
-/// in front of it.
+/// in front of it. Also returns the number of its first sample.
 fn begin<R: Read>(
     input: &mut Input<R>,
     info: Option<StreamInfo>,
     frame: &mut Frame,
     wide: &mut Vec<i64>,
-) -> Result<(StreamInfo, Numbering)> {
+) -> Result<(StreamInfo, Numbering, Option<u64>)> {
     // The first frame tells what numbers mean. In a normal file it has to
     // be right here; if it is damaged, `next_frame` will report that.
     let first = if info.is_some() {
@@ -498,7 +652,7 @@ fn begin<R: Read>(
             } else {
                 Numbering::Unknown(block_size)
             };
-            (info, numbering)
+            (info, numbering, None)
         }
         (Some((header, len)), info) => {
             let numbering = detect_numbering(input, info.as_ref(), &header, len)?;
@@ -510,7 +664,7 @@ fn begin<R: Read>(
                 bits_per_sample: header.bits_per_sample,
                 ..Default::default()
             });
-            (info, numbering)
+            (info, numbering, Some(numbering.first_sample(&header)))
         }
     })
 }
@@ -697,6 +851,10 @@ impl<R: Read> Input<R> {
         Ok(false)
     }
 
+    fn tracks(&self) -> Option<&Tracks> {
+        self.container.as_ref()?.tracks()
+    }
+
     fn clear_buffer(&mut self) {
         self.buffer.clear();
         self.start = 0;
@@ -740,6 +898,19 @@ impl<R: Read> Input<R> {
 }
 
 impl<R: Read + Seek> Input<R> {
+    /// Opens a container that starts here, behind any tags. Returns `None` if
+    /// there is none. `origin` is where positions start to count in the input.
+    fn open_seekable(&mut self, origin: u64, track: Option<usize>) -> Result<Option<Blocks>> {
+        skip_id3v2(self)?;
+        let Some(mut container) = self.detect_container()? else { return Ok(None) };
+        if let Some(index) = track {
+            container.want_track(index);
+        }
+        let blocks = container.open_seekable(&mut self.inner, origin)?;
+        self.container = Some(container);
+        Ok(Some(blocks))
+    }
+
     /// Distance of the stream's end from where it was at the beginning.
     fn end(&mut self) -> Result<u64> {
         let origin = self.origin()?;

@@ -25,6 +25,7 @@ mod subframe;
 mod tags;
 mod writer;
 
+pub use container::Track;
 pub use decoder::FrameDecoder;
 pub use edit::{copy_with_metadata, edit_metadata, replace_metadata};
 pub use error::{Error, Result};
