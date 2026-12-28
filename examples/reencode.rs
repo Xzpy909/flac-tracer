@@ -1,6 +1,6 @@
 //! Decodes a FLAC file and encodes it again, keeping its metadata.
 //!
-//! `cargo run --release --example reencode -- input.flac output.flac [fast|balanced|smallest] [threads]`
+//! `cargo run --release --example reencode -- input.flac output.flac [fast|balanced|smallest|extreme] [threads]`
 
 use std::fs::File;
 use std::time::Instant;
@@ -8,7 +8,8 @@ use std::time::Instant;
 use flac_tracer::{AudioFormat, EncoderOptions, FlacReader, FlacWriter, Metadata};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: reencode input.flac output.flac [fast|balanced|smallest] [threads]";
+    const USAGE: &str =
+        "usage: reencode input.flac output.flac [fast|balanced|smallest|extreme] [threads]";
     let mut args = std::env::args_os().skip(1);
     let input = args.next().ok_or(USAGE)?;
     let output = args.next().ok_or(USAGE)?;
@@ -16,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None | Some(Some("balanced")) => EncoderOptions::BALANCED,
         Some(Some("fast")) => EncoderOptions::FAST,
         Some(Some("smallest")) => EncoderOptions::SMALLEST,
+        Some(Some("extreme")) => EncoderOptions::EXTREME,
         _ => return Err(USAGE.into()),
     };
 

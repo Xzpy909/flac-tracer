@@ -8,8 +8,12 @@ use flac_tracer::{
 };
 use std::io::Cursor;
 
-const PRESETS: [EncoderOptions; 3] =
-    [EncoderOptions::FAST, EncoderOptions::BALANCED, EncoderOptions::SMALLEST];
+const PRESETS: [EncoderOptions; 4] = [
+    EncoderOptions::FAST,
+    EncoderOptions::BALANCED,
+    EncoderOptions::SMALLEST,
+    EncoderOptions::EXTREME,
+];
 
 fn check(format: AudioFormat, options: EncoderOptions, samples: &[i32]) -> usize {
     let file = encode(format, options, samples).unwrap();
@@ -74,9 +78,16 @@ fn unusual_settings() {
     for (block_size, max_lpc_order, max_partition_order) in
         [(16, 32, 15), (17, 32, 0), (192, 5, 3), (4608, 1, 8), (32768, 32, 15), (65535, 32, 15)]
     {
-        let options =
-            EncoderOptions { block_size, max_lpc_order, max_partition_order, exhaustive: false };
-        check(format(2, 16), options, &samples);
+        for variable_blocks in [false, true] {
+            let options = EncoderOptions {
+                block_size,
+                max_lpc_order,
+                max_partition_order,
+                exhaustive: false,
+                variable_blocks,
+            };
+            check(format(2, 16), options, &samples);
+        }
     }
 }
 
@@ -173,9 +184,12 @@ fn floating_point_output() {
 fn threads_do_not_change_the_output() {
     let format = format(2, 16);
     // Whole batches, a part of one, and an incomplete last block.
-    for len in [0, 100, 192, 192 * 16, 192 * 40, 192 * 53 + 7] {
+    for len in [0, 100, 192, 192 * 16, 192 * 40, 192 * 53 + 7, 192 * 16 * 8 + 1, 192 * 16 * 9 + 25]
+    {
         let samples = music(2, 16, len);
-        let options = EncoderOptions { block_size: 192, ..EncoderOptions::SMALLEST };
+        let variable_blocks = len % 3 == 1;
+        let options =
+            EncoderOptions { block_size: 192, variable_blocks, ..EncoderOptions::SMALLEST };
         let expected = encode(format, options, &samples).unwrap();
         for threads in [0, 1, 2, 3, 8] {
             let output = Cursor::new(Vec::new());
@@ -204,7 +218,7 @@ fn settings_for_high_sample_rates() {
     for options in PRESETS {
         assert_eq!(options.for_sample_rate(48000), options);
         let longer = options.for_sample_rate(96000);
-        assert_eq!(longer.block_size, 8192);
+        assert_eq!(longer.block_size, 2 * options.block_size);
         assert_eq!(longer.max_lpc_order, 2 * options.max_lpc_order);
         // Never beyond the subset, but what is there already stays.
         let limit = longer.for_sample_rate(96000).for_sample_rate(96000);
@@ -215,5 +229,48 @@ fn settings_for_high_sample_rates() {
 
         let format = AudioFormat { sample_rate: 96000, channels: 2, bits_per_sample: 24 };
         check(format, longer, &music(2, 24, 20_000));
+    }
+}
+
+#[test]
+fn variable_blocks() {
+    let format = format(2, 16);
+    // Clicks at irregular places in a quiet sound.
+    let mut random = Random(5);
+    let mut samples = music(2, 16, 200_000);
+    let mut loudness = 0.0;
+    for s in &mut samples {
+        loudness = if random.below(30_000) == 0 { 1.0 } else { loudness * 0.999 };
+        let click = loudness * (random.below(20_000) as f64 - 10_000.0);
+        *s = *s / 100 + click as i32;
+    }
+    let sizes = [
+        check(
+            format,
+            EncoderOptions { variable_blocks: false, ..EncoderOptions::EXTREME },
+            &samples,
+        ),
+        check(format, EncoderOptions::EXTREME, &samples),
+    ];
+    assert!(sizes[1] * 100 < sizes[0] * 99, "{sizes:?}");
+
+    let file = encode(format, EncoderOptions::EXTREME, &samples).unwrap();
+    let mut reader = FlacReader::new_seekable(Cursor::new(&file)).unwrap();
+    let info = reader.stream_info().clone();
+    assert_eq!((info.min_block_size, info.max_block_size), (576, 4608));
+    let mut lengths = Vec::new();
+    while let Some(frame) = reader.next_frame().unwrap() {
+        lengths.push(frame.len());
+    }
+    lengths.pop();
+    assert!(lengths.iter().all(|len| len % 576 == 0 && (576..=4608).contains(len)));
+    assert!(lengths.iter().any(|len| *len != lengths[0]));
+
+    for _ in 0..50 {
+        let target = random.below(samples.len() / 2);
+        assert_eq!(reader.seek(target as u64).unwrap(), target as u64);
+        let mut decoded = Vec::new();
+        reader.next_frame().unwrap().unwrap().append_interleaved(&mut decoded);
+        assert!(decoded[..] == samples[2 * target..][..decoded.len()], "{target}");
     }
 }
