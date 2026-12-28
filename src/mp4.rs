@@ -7,9 +7,9 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-use crate::container::RawInput;
+use crate::container::{RawInput, Track, Tracks};
 use crate::error::{Error, Result};
-use crate::metadata::{parse_header, Blocks};
+use crate::metadata::{parse_header, picture_type, Blocks, Picture, Range, MAX_BLOCK_LEN};
 use crate::tags::Tags;
 
 /// Longest header of a box: a size, a name, and a longer size.
@@ -98,6 +98,7 @@ struct Place {
 /// Reads one of the tracks in an MP4 file.
 pub(crate) struct Mp4 {
     raw: RawInput,
+    pub(crate) tracks: Tracks,
     /// Number of the track to read.
     track: u32,
     /// Default sizes of frames in fragments, for each track.
@@ -127,6 +128,7 @@ impl Mp4 {
     pub(crate) fn new(raw: RawInput) -> Self {
         Mp4 {
             raw,
+            tracks: Tracks::default(),
             track: 0,
             default_sizes: Vec::new(),
             fragmented: false,
@@ -215,12 +217,14 @@ impl Mp4 {
         self.raw.skip(size);
         let mut blocks = self.choose_track(&movie)?;
         read_tags(&movie).add_to(&mut blocks);
+        blocks.add_pictures(read_pictures(&movie));
         self.audio_start = self.table.first().map_or(self.raw.position(), |p| p.start);
         Ok(blocks)
     }
 
     fn choose_track(&mut self, movie: &[u8]) -> Result<Blocks> {
         let mut encrypted = false;
+        let mut found = Vec::new();
         for (_, track) in children(movie).filter(|c| &c.0 == b"trak") {
             let Some(tables) = find(track, &[b"mdia", b"minf", b"stbl"]) else { continue };
             let Some(entries) = find(tables, &[b"stsd"]).and_then(|d| d.get(8..)) else {
@@ -228,30 +232,53 @@ impl Mp4 {
             };
             encrypted |= children(entries)
                 .any(|(name, body)| &name == b"enca" && body.windows(4).any(|w| w == b"fLaC"));
-            let Some((_, entry)) = children(entries).find(|c| &c.0 == b"fLaC") else { continue };
+            if let Some((_, entry)) = children(entries).find(|c| &c.0 == b"fLaC") {
+                found.push((track, tables, entry));
+            }
+        }
+        let describe = |&(track, _, entry): &(&[u8], &[u8], &[u8])| Track {
+            name: String::new(),
+            language: find(track, &[b"mdia", b"mdhd"]).and_then(language).unwrap_or_default(),
+            is_default: find(track, &[b"tkhd"])
+                .is_some_and(|h| h.get(3).is_some_and(|f| f & 1 != 0)),
+            stream_info: flac_header(entry).and_then(|h| parse_header(h).ok()?.info),
+        };
+        self.tracks.list = found.iter().map(describe).collect();
+        if let Some(extends) = find(movie, &[b"mvex"]) {
+            self.fragmented = true;
+            self.default_sizes = children(extends)
+                .filter(|c| &c.0 == b"trex")
+                .filter_map(|(_, body)| {
+                    let mut f = Fields(body.get(4..)?);
+                    let (track, _, _) = (f.u32()?, f.u32()?, f.u32()?);
+                    Some((track, f.u32()?))
+                })
+                .collect();
+        }
 
-            let bad = Error::Invalid("incomplete FLAC track in MP4");
+        let fragmented = self.fragmented;
+        let mut chosen = None;
+        let blocks = self.tracks.open(|index| {
+            let (track, tables, entry) = found[index];
             let (Some(number), Some(header), Some(table)) =
                 (track_number(track), flac_header(entry), read_table(tables))
             else {
-                return Err(bad);
+                return Err(Error::Invalid("incomplete FLAC track in MP4"));
             };
+            let mut blocks = parse_header(header)?;
+            let sample_rate = blocks.info.as_ref().map_or(0, |i| i.sample_rate);
+            blocks.range = read_range(movie, track, tables, sample_rate, fragmented);
+            chosen = Some((number, table));
+            Ok(blocks)
+        })?;
+        if let Some((number, table)) = chosen {
             self.track = number;
             self.table = table;
-            if let Some(extends) = find(movie, &[b"mvex"]) {
-                self.fragmented = true;
-                self.default_sizes = children(extends)
-                    .filter(|c| &c.0 == b"trex")
-                    .filter_map(|(_, body)| {
-                        let mut f = Fields(body.get(4..)?);
-                        let (track, _, _) = (f.u32()?, f.u32()?, f.u32()?);
-                        Some((track, f.u32()?))
-                    })
-                    .collect();
-            }
-            return parse_header(header);
         }
-        Err(if encrypted { Error::Unsupported("encrypted track in MP4") } else { Error::NotFlac })
+        blocks.ok_or(match encrypted {
+            true => Error::Unsupported("encrypted track in MP4"),
+            false => Error::NotFlac,
+        })
     }
 
     pub(crate) fn read(&mut self, input: &mut impl Read, out: &mut [u8]) -> io::Result<usize> {
@@ -442,13 +469,17 @@ enum Value {
     Pair(&'static str),
 }
 
+/// Finds the box with tags and pictures of the whole file.
+fn find_meta(movie: &[u8]) -> Option<&[u8]> {
+    let meta = find(movie, &[b"udta", b"meta"]).or_else(|| find(movie, &[b"meta"]))?;
+    // QuickTime does without the four bytes for a version and flags.
+    Some(if meta.get(4..8) == Some(b"hdlr") { meta } else { meta.get(4..)? })
+}
+
 /// Reads the tags of the whole file.
 fn read_tags(movie: &[u8]) -> Tags {
     let mut tags = Tags::default();
-    let meta = find(movie, &[b"udta", b"meta"]).or_else(|| find(movie, &[b"meta"]));
-    // QuickTime does without the four bytes for a version and flags.
-    let meta = meta.map(|m| if m.get(4..8) == Some(b"hdlr") { m } else { &m[m.len().min(4)..] });
-    let Some(meta) = meta else { return tags };
+    let Some(meta) = find_meta(movie) else { return tags };
     let names = find(meta, &[b"keys"]).and_then(|k| k.get(8..)).unwrap_or_default();
     let names: Vec<_> = children(names).map(|(_, name)| String::from_utf8_lossy(name)).collect();
 
@@ -509,6 +540,101 @@ fn read_tags(movie: &[u8]) -> Tags {
         }
     }
     tags
+}
+
+/// Reads the pictures of the whole file. The first one is the cover.
+fn read_pictures(movie: &[u8]) -> Vec<Picture> {
+    let list = find_meta(movie).and_then(|meta| find(meta, &[b"ilst"])).unwrap_or_default();
+    let covers = children(list).filter(|c| &c.0 == b"covr").flat_map(|c| children(c.1));
+    let values = covers.filter(|c| &c.0 == b"data").filter_map(|c| {
+        let data = c.1.get(8..).filter(|d| !d.is_empty() && d.len() < MAX_BLOCK_LEN)?;
+        let claimed = match Fields(c.1).u32()? {
+            13 => "image/jpeg",
+            14 => "image/png",
+            27 => "image/bmp",
+            _ => "",
+        };
+        Some((picture_type(data).unwrap_or(claimed), data))
+    });
+    let picture = |(i, (mime_type, data)): (usize, (&str, &[u8]))| Picture {
+        picture_type: if i == 0 { 3 } else { 0 },
+        mime_type: mime_type.into(),
+        data: data.into(),
+        ..Default::default()
+    };
+    values.enumerate().map(picture).collect()
+}
+
+/// Reads the times in a header of the whole file or of a track. Returns the
+/// number of units in a second and what comes after the length.
+fn time_scale(header: &[u8]) -> Option<(u32, &[u8])> {
+    let (at, end) = if *header.first()? == 1 { (20, 32) } else { (12, 20) };
+    Some((Fields(header.get(at..)?).u32()?, header.get(end..)?))
+}
+
+/// Language of a track: three letters with five bits each.
+fn language(header: &[u8]) -> Option<String> {
+    let (_, rest) = time_scale(header)?;
+    let packed = u16::from_be_bytes([*rest.first()?, *rest.get(1)?]);
+    let letters = [10, 5, 0].map(|shift| (packed >> shift & 31) as u8 + 0x60);
+    let known = letters.iter().all(u8::is_ascii_lowercase) && &letters != b"und";
+    known.then(|| letters.iter().map(|&b| char::from(b)).collect())
+}
+
+/// Finds out which part of a track is to be played.
+fn read_range(
+    movie: &[u8],
+    track: &[u8],
+    tables: &[u8],
+    sample_rate: u32,
+    fragmented: bool,
+) -> Option<Range> {
+    let (movie_scale, _) = time_scale(find(movie, &[b"mvhd"])?)?;
+    let (scale, _) = time_scale(find(track, &[b"mdia", b"mdhd"])?)?;
+    if movie_scale == 0 || scale == 0 || sample_rate == 0 {
+        return None;
+    }
+    let convert = |time: u64, scale: u32| {
+        let samples = u128::from(time) * u128::from(sample_rate) / u128::from(scale);
+        u64::try_from(samples).ok()
+    };
+    // The length of the frames. In fragments, there are more of them.
+    let durations = find(tables, &[b"stts"]).and_then(|d| d.get(8..)).unwrap_or_default();
+    let length = durations.chunks_exact(8).try_fold(0u64, |sum, entry| {
+        let mut f = Fields(entry);
+        sum.checked_add(u64::from(f.u32()?) * u64::from(f.u32()?))
+    });
+    let available = length.filter(|&l| l > 0 && !fragmented).and_then(|l| convert(l, scale));
+    let mut range = Range { start: 0, end: None, tolerance: 0, available };
+
+    let mut edits = find(track, &[b"edts", b"elst"]).map_or(&[][..], |list| list);
+    let long = edits.first() == Some(&1);
+    edits = edits.get(8..).unwrap_or_default();
+    let mut parts = Vec::new();
+    for entry in edits.chunks_exact(if long { 20 } else { 12 }) {
+        let mut f = Fields(entry);
+        let (duration, start) = if long {
+            (f.u64()?, f.u64()? as i64)
+        } else {
+            (f.u32()?.into(), i64::from(f.u32()? as i32))
+        };
+        // A negative time stands for a pause in front of the audio.
+        if let Ok(start) = u64::try_from(start) {
+            parts.push((convert(start, scale)?, duration));
+        }
+    }
+    // Several parts could come in any order. Everything is played then.
+    if let [(start, duration)] = parts[..] {
+        range.start = start;
+        // A length of 0 means everything. With fragments, it may only count what
+        // comes before them.
+        if duration > 0 && !fragmented {
+            range.end = Some(start.checked_add(convert(duration, movie_scale)?)?);
+            // One unit, which is often a millisecond.
+            range.tolerance = convert(1, movie_scale)? + 1;
+        }
+    }
+    Some(range)
 }
 
 fn track_number(track: &[u8]) -> Option<u32> {
@@ -574,7 +700,7 @@ fn read_table(tables: &[u8]) -> Option<Vec<Place>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container::testing::{check, noise, packets, tags, title, MONO, STEREO};
+    use crate::container::testing::{check, noise, packets, pictures, tags, title, MONO, STEREO};
     use crate::reader::FlacReader;
     use crate::writer::AudioFormat;
     use std::io::Cursor;
@@ -890,6 +1016,186 @@ mod tests {
             meta[i] ^= 0x81;
             read(&meta, false);
         }
+    }
+
+    #[test]
+    fn covers() {
+        let png = [&b"\x89PNG"[..], &[5; 90]].concat();
+        let list = [
+            item(b"\xA9nam", &[(1, b"Whiplash")]),
+            // The second one claims a wrong type, and the last one is unknown.
+            item(b"covr", &[(13, b"jpeg"), (13, &png), (0, b"what"), (0, b"")]),
+        ];
+        let meta = [vec![0; 4], boxed(b"ilst", &list.concat())].concat();
+        let file = |frames: &[Vec<u8>], header: &[u8]| {
+            let track = track(1, b"fLaC", header, frames, &[8], false);
+            let movie = boxed(b"moov", &[track, boxed(b"udta", &boxed(b"meta", &meta))].concat());
+            [boxed(b"ftyp", b"isom"), movie].concat()
+        };
+        let packets = packets(MONO, &noise(1000, 14), "Calypso");
+        let mut header = packets[0][13..].to_vec();
+        let without = file(&packets[3..], &[&header[..], &packets[2]].concat());
+        let reader = FlacReader::new(&without[..]).unwrap();
+        let expected = [(3, "image/jpeg", &b"jpeg"[..]), (0, "image/png", &png), (0, "", b"what")];
+        assert_eq!(pictures(&reader), expected);
+
+        // A picture of the track itself comes first. This one is empty.
+        header.extend([0x86, 0, 0, 32]);
+        header.extend([0; 32]);
+        let with = file(&packets[3..], &header);
+        assert_eq!(pictures(&FlacReader::new(&with[..]).unwrap()), [(0, "", &b""[..])]);
+    }
+
+    /// Adds boxes at the end of another one, which is found by its path.
+    fn insert(data: &[u8], path: &[&[u8; 4]], new: &[u8]) -> Vec<u8> {
+        let Some((first, rest)) = path.split_first() else { return [data, new].concat() };
+        children(data)
+            .flat_map(|(name, body)| {
+                boxed(&name, &if name == **first { insert(body, rest, new) } else { body.into() })
+            })
+            .collect()
+    }
+
+    fn time_header(name: &[u8; 4], scale: u32) -> Vec<u8> {
+        boxed(name, &[numbers(&[0, 0, 0, scale, 0]), b"\x15\xC7\0\0".to_vec()].concat())
+    }
+
+    /// A file with these entries in its edit list. The track has frames of 1024
+    /// samples from number `first` on, and twice as many units as samples.
+    fn edited(samples: &[i32], first: usize, edits: &[[u32; 2]], long: bool) -> Vec<u8> {
+        let packets = packets(MONO, samples, "Whiplash");
+        let header = [&packets[0][13..], &packets[1], &packets[2]].concat();
+        let frames = &packets[3 + first..];
+        let start = boxed(b"ftyp", b"isom");
+        let offsets: Vec<_> = frames
+            .chunks(3)
+            .scan(start.len() as u64 + 8, |at, chunk| {
+                let this = *at;
+                *at += chunk.iter().map(|f| f.len() as u64).sum::<u64>();
+                Some(this)
+            })
+            .collect();
+        let track = track(1, b"fLaC", &header, frames, &offsets, false);
+        let list = edits.iter().flat_map(|&[duration, start]| {
+            let time = i64::from(start as i32).to_be_bytes();
+            let duration = u64::from(duration).to_be_bytes();
+            let from = if long { 0 } else { 4 };
+            [&duration[from..], &time[from..], &[0, 1, 0, 0]].concat()
+        });
+        let version = if long { 1 << 24 } else { 0 };
+        let count = edits.len() as u32;
+        let list = [numbers(&[version, count]), list.collect()].concat();
+        let durations = numbers(&[0, 1, frames.len() as u32, 2048]);
+
+        let track = insert(&track, &[b"trak"], &boxed(b"edts", &boxed(b"elst", &list)));
+        let track = insert(&track, &[b"trak", b"mdia"], &time_header(b"mdhd", 96_000));
+        let path: [&[u8; 4]; 4] = [b"trak", b"mdia", b"minf", b"stbl"];
+        let track = insert(&track, &path, &boxed(b"stts", &durations));
+        let movie = boxed(b"moov", &[time_header(b"mvhd", 1000), track].concat());
+        [start, boxed(b"mdat", &frames.concat()), movie].concat()
+    }
+
+    #[test]
+    fn edit_lists() {
+        let samples = noise(48_000, 14);
+        // Units of the start are half samples, those of the length are
+        // milliseconds. The largest number stands for a pause.
+        let pause = [500, u32::MAX];
+        for (first, edits, start, end) in [
+            (0, &[][..], 0, 48_000),
+            (0, &[[1000, 0]], 0, 48_000),
+            (0, &[pause, [0, 0]], 0, 48_000),
+            // Too close to the end to be meant.
+            (0, &[[999, 0]], 0, 48_000),
+            (0, &[[0, 200]], 100, 48_000),
+            (0, &[[500, 0]], 0, 24_000),
+            (0, &[pause, [500, 20_000]], 10_000, 34_000),
+            (0, &[[1, 20_002]], 10_001, 10_049),
+            (3, &[], 3072, 48_000),
+            (3, &[[500, 200]], 3172, 27_172),
+            // Several parts are not supported.
+            (0, &[[100, 0], [100, 50_000]], 0, 48_000),
+        ] {
+            for long in [false, true] {
+                let file = edited(&samples, first, edits, long);
+                let part = &samples[start..end];
+                let mut reader = FlacReader::new_seekable(Cursor::new(file)).unwrap();
+                assert_eq!(reader.stream_info().total_samples, Some(part.len() as u64));
+                assert_eq!(check(&mut reader, part), (part.len(), 0), "{first} {edits:?}");
+                let all = part.len() == samples.len();
+                assert_eq!(reader.md5_matches(), all.then_some(true));
+                for target in (0..part.len()).step_by(1777).chain([part.len() - 1, 0]) {
+                    assert_eq!(reader.seek(target as u64).unwrap(), target as u64);
+                    let frame = reader.next_frame().unwrap().unwrap();
+                    assert_eq!(frame.first_sample(), target as u64);
+                    let channel = &frame.channels()[0];
+                    assert!(channel[..] == part[target..][..channel.len()]);
+                }
+                for target in [part.len() as u64, u64::MAX] {
+                    assert_eq!(reader.seek(target).unwrap(), part.len() as u64);
+                    assert!(reader.next_frame().unwrap().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_edit_lists() {
+        let file = edited(&noise(10_000, 14), 1, &[[90, 3000]], false);
+        let index = file.windows(4).position(|w| w == b"moov").unwrap();
+        for position in index..file.len() {
+            for bits in [0x80, 0xFF, 1] {
+                let mut file = file.clone();
+                file[position] ^= bits;
+                let Ok(mut reader) = FlacReader::new_seekable(Cursor::new(&file)) else { continue };
+                while !matches!(reader.next_frame(), Ok(None)) {}
+                for target in [0, 3000, u64::MAX] {
+                    reader.seek(target).unwrap();
+                    while !matches!(reader.next_frame(), Ok(None)) {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn several_tracks() {
+        let packets = |name, len| packets(MONO, &noise(len, 14), name);
+        let (first, second) = (packets("Whiplash", 5000), packets("Moonforge", 9000));
+        let start = boxed(b"ftyp", b"isom");
+        let mut at = start.len() as u64 + 8;
+        let mut tracks = track(1, b"avc1", &[], &[vec![0; 9]], &[8], false);
+        for (number, packets) in [(2, &first), (3, &second)] {
+            let header = [&packets[0][13..], &packets[1], &packets[2]].concat();
+            let frames = &packets[3..];
+            let offsets: Vec<_> = frames
+                .chunks(3)
+                .scan(at, |at, chunk| {
+                    let this = *at;
+                    *at += chunk.iter().map(|f| f.len() as u64).sum::<u64>();
+                    Some(this)
+                })
+                .collect();
+            at += frames.iter().map(|f| f.len() as u64).sum::<u64>();
+            let track = track(number, b"fLaC", &header, frames, &offsets, false);
+            tracks.extend(insert(&track, &[b"trak", b"mdia"], &time_header(b"mdhd", 48_000)));
+        }
+        let data = [first[3..].concat(), second[3..].concat()].concat();
+        let file = [start, boxed(b"mdat", &data), boxed(b"moov", &tracks)].concat();
+        let mut reader = FlacReader::new_seekable(Cursor::new(file)).unwrap();
+        assert_eq!(reader.tracks().len(), 2);
+        assert_eq!(reader.tracks()[0].language, "eng");
+        for (index, name, len) in [(1, "Moonforge", 9000), (0, "Whiplash", 5000)] {
+            assert_eq!(
+                reader.tracks()[index].stream_info.as_ref().unwrap().total_samples,
+                Some(len)
+            );
+            reader.select_track(index).unwrap();
+            assert_eq!((title(&reader), reader.current_track()), (name.into(), index));
+            assert_eq!(check(&mut reader, &noise(len as usize, 14)), (len as usize, 0));
+            assert_eq!(reader.md5_matches(), Some(true));
+        }
+        assert!(reader.select_track(2).is_err());
+        assert_eq!(reader.tracks().len(), 2);
     }
 
     #[test]

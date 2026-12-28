@@ -8,9 +8,9 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-use crate::container::RawInput;
+use crate::container::{RawInput, Track, Tracks};
 use crate::error::{Error, Result};
-use crate::metadata::{parse_header, Blocks};
+use crate::metadata::{parse_header, picture_type, Blocks, Metadata, Picture, MAX_BLOCK_LEN};
 use crate::tags::{has_tags, Tags};
 
 /// Longest header of an element: an identifier and a size.
@@ -34,6 +34,16 @@ const ENCODING_TYPE: u32 = 0x5033;
 const COMPRESSION: u32 = 0x5034;
 const COMPRESSION_METHOD: u32 = 0x4254;
 const COMPRESSION_SETTINGS: u32 = 0x4255;
+const TRACK_NAME: u32 = 0x536E;
+const TRACK_LANGUAGE: u32 = 0x22_B59C;
+const TRACK_LANGUAGE_BCP47: u32 = 0x22_B59D;
+const TRACK_IS_DEFAULT: u32 = 0x88;
+const ATTACHMENTS: u32 = 0x1941_A469;
+const ATTACHED_FILE: u32 = 0x61A7;
+const FILE_NAME: u32 = 0x466E;
+const FILE_DESCRIPTION: u32 = 0x467E;
+const FILE_TYPE: u32 = 0x4660;
+const FILE_DATA: u32 = 0x465C;
 const SEEK_HEAD: u32 = 0x114D_9B74;
 const SEEK: u32 = 0x4DBB;
 const SEEK_ID: u32 = 0x53AB;
@@ -141,19 +151,71 @@ fn text(data: &[u8]) -> String {
     String::from_utf8_lossy(data).trim_end_matches('\0').into()
 }
 
+fn describe_track(entry: &[u8]) -> Track {
+    let language = child(entry, TRACK_LANGUAGE_BCP47).or(child(entry, TRACK_LANGUAGE));
+    // English is the default.
+    let language = language.map_or("eng".into(), text);
+    Track {
+        name: child(entry, TRACK_NAME).map(text).unwrap_or_default(),
+        language: if language == "und" { String::new() } else { language },
+        is_default: child(entry, TRACK_IS_DEFAULT).is_none_or(|d| unsigned(d) != 0),
+        stream_info: child(entry, CODEC_PRIVATE).and_then(|h| parse_header(h).ok()?.info),
+    }
+}
+
+/// Returns what was removed from the start of every frame of a track.
+fn removed_prefix(entry: &[u8]) -> Result<Vec<u8>> {
+    let mut prefix = Vec::new();
+    let encodings = child(entry, CONTENT_ENCODINGS).unwrap_or_default();
+    for (_, encoding) in children(encodings).filter(|c| c.0 == CONTENT_ENCODING) {
+        // By default, an encoding applies to the blocks and is zlib.
+        let scope = child(encoding, ENCODING_SCOPE).map_or(1, unsigned);
+        let encrypted = child(encoding, ENCODING_TYPE).map_or(0, unsigned) != 0;
+        let compression = child(encoding, COMPRESSION).unwrap_or_default();
+        let method = child(compression, COMPRESSION_METHOD).map_or(0, unsigned);
+        if encrypted {
+            return Err(Error::Unsupported("encrypted track in Matroska"));
+        }
+        if method != 3 || scope != 1 {
+            return Err(Error::Unsupported("compressed track in Matroska"));
+        }
+        prefix.extend(child(compression, COMPRESSION_SETTINGS).unwrap_or_default());
+    }
+    Ok(prefix)
+}
+
+/// Returns an attached file if it is a picture. By convention, covers are named
+/// `cover` or `small_cover`, sometimes with an addition such as `_land`.
+fn read_picture(file: &[u8]) -> Option<Picture> {
+    let data = child(file, FILE_DATA)?;
+    let claimed = child(file, FILE_TYPE).map(text).filter(|t| t.starts_with("image/"));
+    let mime_type = picture_type(data).map(String::from).or(claimed)?;
+    let name = child(file, FILE_NAME).map(text).unwrap_or_default().to_ascii_lowercase();
+    Some(Picture {
+        picture_type: if name.starts_with("cover") { 3 } else { 0 },
+        mime_type,
+        description: child(file, FILE_DESCRIPTION).map(text).unwrap_or_default(),
+        data: data.into(),
+        ..Default::default()
+    })
+}
+
 /// What comes before the audio of a segment.
 struct Start {
     blocks: Blocks,
     title: Option<String>,
     /// Contents of all lists of tags so far.
     tags: Vec<u8>,
-    /// Where a list of tags is, according to the index.
+    pictures: Vec<Picture>,
+    /// Where the tags and the attached files are, according to the index.
     tags_at: Option<u64>,
+    attachments_at: Option<u64>,
 }
 
 /// Reads one of the tracks in a Matroska file.
 pub(crate) struct Matroska {
     raw: RawInput,
+    pub(crate) tracks: Tracks,
     /// Number of the track to read.
     track: u64,
     /// Another number, which tags use to name the track.
@@ -180,6 +242,7 @@ impl Matroska {
     pub(crate) fn new(raw: RawInput) -> Self {
         Matroska {
             raw,
+            tracks: Tracks::default(),
             track: 0,
             track_uid: 0,
             prefix: Vec::new(),
@@ -212,7 +275,7 @@ impl Matroska {
 
     pub(crate) fn open(&mut self, input: &mut impl Read) -> Result<Blocks> {
         let mut start = self.open_segment(input)?.ok_or(Error::NotFlac)?;
-        self.add_tags(&mut start);
+        self.finish_start(&mut start);
         Ok(start.blocks)
     }
 
@@ -224,19 +287,32 @@ impl Matroska {
         origin: u64,
     ) -> Result<Blocks> {
         let mut start = self.open_segment(input)?.ok_or(Error::NotFlac)?;
-        let tags_at = start.tags_at.filter(|_| start.tags.is_empty() && !has_tags(&start.blocks));
-        if let Some(position) = tags_at.and_then(|at| origin.checked_add(at)) {
-            let back = self.raw.position();
-            input.seek(SeekFrom::Start(position))?;
-            self.raw.reset(position - origin);
+        let back = self.raw.position();
+        let has_pictures = start.blocks.others.iter().any(|m| matches!(m, Metadata::Picture(_)));
+        let wanted = [
+            (TAGS, start.tags_at.filter(|_| start.tags.is_empty() && !has_tags(&start.blocks))),
+            // These may have been there already, if they came before the audio.
+            (ATTACHMENTS, start.attachments_at.filter(|&at| at >= back && !has_pictures)),
+        ];
+        for (id, position) in wanted {
+            let Some((position, target)) = position.and_then(|p| Some((p, origin.checked_add(p)?)))
+            else {
+                continue;
+            };
+            input.seek(SeekFrom::Start(target))?;
+            self.raw.reset(position);
             self.raw.fill(input, MAX_HEADER_LEN)?;
-            if let Some(element) = Element::parse(self.raw.available()).filter(|e| e.id == TAGS) {
-                start.tags = self.take_contents(input, element)?.unwrap_or_default();
+            if let Some(element) = Element::parse(self.raw.available()).filter(|e| e.id == id) {
+                if id == TAGS {
+                    start.tags = self.take_contents(input, element)?.unwrap_or_default();
+                } else {
+                    start.pictures = self.read_attachments(input, element)?;
+                }
             }
             input.seek(SeekFrom::Start(origin + back))?;
             self.raw.reset(back);
         }
-        self.add_tags(&mut start);
+        self.finish_start(&mut start);
         Ok(start.blocks)
     }
 
@@ -254,7 +330,7 @@ impl Matroska {
                 return Ok(None);
             }
             if let Some(mut start) = self.open_segment(input)? {
-                self.add_tags(&mut start);
+                self.finish_start(&mut start);
                 return Ok(Some(start.blocks));
             }
         }
@@ -271,7 +347,8 @@ impl Matroska {
         self.clear_body();
         let bad = Error::Invalid("damaged start of a Matroska file");
         let mut blocks = None;
-        let (mut title, mut tags, mut tags_at) = (None, Vec::new(), None);
+        let (mut title, mut tags, mut pictures) = (None, Vec::new(), Vec::new());
+        let (mut tags_at, mut attachments_at) = (None, None);
         let mut contents_start = 0;
         loop {
             self.raw.fill(input, MAX_HEADER_LEN)?;
@@ -307,18 +384,60 @@ impl Matroska {
                 (TAGS, _) => tags.extend(self.take_contents(input, element)?.unwrap_or_default()),
                 (SEEK_HEAD, _) => {
                     let list = self.take_contents(input, element)?.unwrap_or_default();
-                    let id = TAGS.to_be_bytes();
-                    let entry = children(&list)
-                        .find(|c| c.0 == SEEK && child(c.1, SEEK_ID) == Some(&id[..]))
-                        .and_then(|c| child(c.1, SEEK_POSITION));
-                    tags_at = entry.and_then(|at| contents_start.checked_add(unsigned(at)));
+                    let find = |id: u32| {
+                        let id = id.to_be_bytes();
+                        let entry = children(&list)
+                            .find(|c| c.0 == SEEK && child(c.1, SEEK_ID) == Some(&id[..]))?;
+                        contents_start.checked_add(unsigned(child(entry.1, SEEK_POSITION)?))
+                    };
+                    (tags_at, attachments_at) = (find(TAGS), find(ATTACHMENTS));
+                }
+                (ATTACHMENTS, Some(_)) => {
+                    pictures.extend(self.read_attachments(input, element)?);
                 }
                 (_, Some(size)) => self.raw.skip((header_len as u64).saturating_add(size)),
                 _ if blocks.is_some() => break,
                 _ => return Err(bad),
             }
         }
-        Ok(blocks.map(|blocks| Start { blocks, title, tags, tags_at }))
+        Ok(blocks.map(|blocks| Start { blocks, title, tags, pictures, tags_at, attachments_at }))
+    }
+
+    /// Reads the pictures among the attached files.
+    fn read_attachments(
+        &mut self,
+        input: &mut impl Read,
+        element: Element,
+    ) -> io::Result<Vec<Picture>> {
+        self.raw.skip(element.header_len as u64);
+        let end = self.raw.position().saturating_add(element.size.unwrap_or(0));
+        let mut pictures = Vec::new();
+        while self.raw.position() < end {
+            self.raw.fill(input, MAX_HEADER_LEN)?;
+            let Some(file) = Element::parse(self.raw.available()) else { break };
+            let Some(len) = file.size.and_then(|s| s.checked_add(file.header_len as u64)) else {
+                break;
+            };
+            // Others can be fonts, for example.
+            if file.id != ATTACHED_FILE || len > MAX_BLOCK_LEN as u64 {
+                self.raw.skip(len.min(end - self.raw.position()));
+            } else if let Some(file) = self.take_contents(input, file)? {
+                pictures.extend(read_picture(&file));
+            }
+        }
+        self.raw.skip(end.saturating_sub(self.raw.position()));
+        // The cover comes first, whatever its place in the file.
+        pictures.sort_by_key(|p| p.picture_type != 3);
+        if let Some(first) = pictures.first_mut() {
+            first.picture_type = 3;
+        }
+        Ok(pictures)
+    }
+
+    /// Adds what the file has besides the track.
+    fn finish_start(&self, start: &mut Start) {
+        self.add_tags(start);
+        start.blocks.add_pictures(std::mem::take(&mut start.pictures));
     }
 
     /// Reads the element that is next in the input. Returns `None` if it is cut
@@ -391,33 +510,30 @@ impl Matroska {
     }
 
     fn choose_track(&mut self, tracks: &[u8]) -> Result<Option<Blocks>> {
-        let entry = children(tracks).filter(|c| c.0 == TRACK_ENTRY).find(|c| is_flac(c.1));
-        let Some((_, entry)) = entry else { return Ok(None) };
-        let bad = Error::Invalid("incomplete FLAC track in Matroska");
-        let (Some(number), Some(header)) =
-            (child(entry, TRACK_NUMBER), child(entry, CODEC_PRIVATE))
-        else {
-            return Err(bad);
-        };
-        self.track = unsigned(number);
-        self.track_uid = child(entry, TRACK_UID).map_or(0, unsigned);
-        self.prefix.clear();
-        let encodings = child(entry, CONTENT_ENCODINGS).unwrap_or_default();
-        for (_, encoding) in children(encodings).filter(|c| c.0 == CONTENT_ENCODING) {
-            // By default, an encoding applies to the blocks and is zlib.
-            let scope = child(encoding, ENCODING_SCOPE).map_or(1, unsigned);
-            let encrypted = child(encoding, ENCODING_TYPE).map_or(0, unsigned) != 0;
-            let compression = child(encoding, COMPRESSION).unwrap_or_default();
-            let method = child(compression, COMPRESSION_METHOD).map_or(0, unsigned);
-            if encrypted {
-                return Err(Error::Unsupported("encrypted track in Matroska"));
-            }
-            if method != 3 || scope != 1 {
-                return Err(Error::Unsupported("compressed track in Matroska"));
-            }
-            self.prefix.extend(child(compression, COMPRESSION_SETTINGS).unwrap_or_default());
+        let entries: Vec<_> = children(tracks)
+            .filter(|c| c.0 == TRACK_ENTRY && is_flac(c.1))
+            .map(|(_, entry)| entry)
+            .collect();
+        self.tracks.list = entries.iter().map(|entry| describe_track(entry)).collect();
+        let mut chosen = None;
+        let blocks = self.tracks.open(|index| {
+            let entry = entries[index];
+            let bad = Error::Invalid("incomplete FLAC track in Matroska");
+            let (Some(number), Some(header)) =
+                (child(entry, TRACK_NUMBER), child(entry, CODEC_PRIVATE))
+            else {
+                return Err(bad);
+            };
+            let prefix = removed_prefix(entry)?;
+            let uid = child(entry, TRACK_UID).map_or(0, unsigned);
+            let blocks = parse_header(header)?;
+            chosen = Some((unsigned(number), uid, prefix));
+            Ok(blocks)
+        })?;
+        if let Some((number, uid, prefix)) = chosen {
+            (self.track, self.track_uid, self.prefix) = (number, uid, prefix);
         }
-        parse_header(header).map(Some)
+        Ok(blocks)
     }
 
     pub(crate) fn read(&mut self, input: &mut impl Read, out: &mut [u8]) -> io::Result<usize> {
@@ -646,7 +762,7 @@ fn split_block(block: &[u8]) -> Option<Vec<&[u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container::testing::{check, noise, packets, tags, title, MONO, STEREO};
+    use crate::container::testing::{check, noise, packets, pictures, tags, title, MONO, STEREO};
     use crate::reader::FlacReader;
     use crate::writer::AudioFormat;
     use std::io::Cursor;
@@ -896,6 +1012,113 @@ mod tests {
              TITLE=Whiplash, ARTIST=Moonforge, TRACKNUMBER=3"
         );
         assert_eq!(read(&[of(50, &song)]), "TITLE=Whiplash, ARTIST=Moonforge, TRACKNUMBER=3");
+    }
+
+    #[test]
+    fn attached_pictures() {
+        let samples = noise(20_000, 14);
+        let file = |name: &str, mime_type: &str, data: &[u8]| {
+            let parts = [
+                element(FILE_NAME, name.as_bytes()),
+                element(FILE_TYPE, mime_type.as_bytes()),
+                element(FILE_DATA, data),
+            ];
+            element(ATTACHED_FILE, &parts.concat())
+        };
+        let jpeg = b"\xFF\xD8\xFF\xE0 cover";
+        let files = [
+            file("font.ttf", "font/ttf", &[1; 5000]),
+            file("back.png", "image/png", b"back"),
+            file("Cover.jpg", "image/jpeg", jpeg),
+            file("huge.png", "image/png", &vec![0; 1 << 24]),
+        ];
+        let attachments = element(ATTACHMENTS, &files.concat());
+        let expected = [(3, "image/jpeg", &jpeg[..]), (0, "image/png", b"back")];
+
+        let plain = tagged(&[], false, false, &samples);
+        // Both are the last elements in front of the audio.
+        let before = plain.windows(4).position(|w| w == TAGS.to_be_bytes()).unwrap();
+        let segment = 12 + 12;
+        let (head, tail) = plain[segment..].split_at(before - segment);
+        let index = |position: u64| {
+            let entry = [
+                element(SEEK_ID, &ATTACHMENTS.to_be_bytes()),
+                element(SEEK_POSITION, &position.to_be_bytes()),
+            ];
+            element(SEEK_HEAD, &element(SEEK, &entry.concat()))
+        };
+        let len = index(0).len();
+        for at_end in [false, true] {
+            let contents = if at_end {
+                let position = (len + head.len() + tail.len()) as u64;
+                [&index(position), head, tail, &attachments].concat()
+            } else {
+                [&index((len + head.len()) as u64), head, &attachments, tail].concat()
+            };
+            let file = [element(EBML, &[]), element(SEGMENT, &contents)].concat();
+            let mut reader = FlacReader::new_seekable(Cursor::new(&file)).unwrap();
+            assert_eq!(pictures(&reader), expected);
+            assert_eq!(check(&mut reader, &samples), (samples.len(), 0));
+            let mut reader = FlacReader::new(&file[..]).unwrap();
+            assert_eq!(pictures(&reader), if at_end { &[][..] } else { &expected });
+            assert_eq!(check(&mut reader, &samples), (samples.len(), 0));
+        }
+    }
+
+    #[test]
+    fn several_tracks() {
+        let streams = [("Whiplash", 5000), ("Moonforge", 9000), ("Calypso", 7000)];
+        let mut entries = track(9, b"A_OPUS", &[], PLAIN);
+        let mut clusters = Vec::new();
+        for (i, (name, len)) in streams.into_iter().enumerate() {
+            let packets = packets(MONO, &noise(len, 14), name);
+            let header = [&packets[0][9..], &packets[1], &packets[2]].concat();
+            let mut extra = vec![element(TRACK_NAME, name.as_bytes())];
+            if i == 0 {
+                // Compressed in a way that is not supported.
+                let encoding = element(CONTENT_ENCODING, &element(COMPRESSION, &[]));
+                extra.push(element(CONTENT_ENCODINGS, &encoding));
+            } else {
+                extra.push(element(TRACK_IS_DEFAULT, &[0]));
+                extra.push(element(TRACK_LANGUAGE, if i == 1 { b"und" } else { b"hun" }));
+            }
+            let entry = track(i as u8 + 1, b"A_FLAC", &header, PLAIN);
+            let (_, body) = children(&entry).next().unwrap();
+            entries.extend(element(TRACK_ENTRY, &[body, &extra.concat()].concat()));
+            for frame in &packets[3..] {
+                clusters.push(block(i as u8 + 1, std::slice::from_ref(frame), PLAIN));
+            }
+        }
+        let cluster = element(CLUSTER, &clusters.concat());
+        let segment = element(SEGMENT, &[element(TRACKS, &entries), cluster].concat());
+        let file = [b"junk".to_vec(), element(EBML, &[]), segment].concat();
+        let mut input = Cursor::new([&file[..], &file[4..]].concat());
+        input.set_position(4);
+
+        let mut reader = FlacReader::new(input).unwrap();
+        // The first one that works.
+        assert_eq!((title(&reader), reader.current_track()), ("Moonforge".into(), 1));
+        let list: Vec<_> =
+            reader.tracks().iter().map(|t| (&t.name[..], &t.language[..], t.is_default)).collect();
+        let expected =
+            [("Whiplash", "eng", true), ("Moonforge", "", false), ("Calypso", "hun", false)];
+        assert_eq!(list, expected);
+        for index in [2, 1, 2] {
+            assert!(matches!(reader.select_track(0), Err(Error::Unsupported(_))));
+            assert!(reader.next_frame().unwrap().is_none());
+            reader.select_track(index).unwrap();
+            let (name, len) = streams[index];
+            assert_eq!((title(&reader), reader.current_track()), (name.into(), index));
+            assert_eq!(check(&mut reader, &noise(len, 14)), (len, 0));
+            assert_eq!(reader.seek(1234).unwrap(), 1234);
+        }
+        // The choice also applies to what follows.
+        assert!(reader.next_stream().unwrap());
+        assert_eq!(title(&reader), "Calypso");
+        assert!(!reader.next_stream().unwrap());
+        assert!(reader.select_track(3).is_err());
+        reader.select_track(1).unwrap();
+        assert_eq!(check(&mut reader, &noise(9000, 14)), (9000, 0));
     }
 
     #[test]

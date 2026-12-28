@@ -4,12 +4,58 @@ use std::io::{self, Read, Seek};
 
 use crate::error::Result;
 use crate::matroska::Matroska;
-use crate::metadata::Blocks;
+use crate::metadata::{Blocks, StreamInfo};
 use crate::mp4::Mp4;
 use crate::ogg::Ogg;
 
 /// How much is read from the input at once.
 const CHUNK: usize = 1 << 16;
+
+/// A FLAC track in a Matroska or MP4 file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Track {
+    /// Name of the track, empty if unknown.
+    pub name: String,
+    /// Language as a code such as `eng` or `en-US`, empty if unknown.
+    pub language: String,
+    /// Whether players should prefer this track if nothing else was chosen.
+    pub is_default: bool,
+    /// Properties of the audio, `None` if they are damaged.
+    pub stream_info: Option<StreamInfo>,
+}
+
+/// The FLAC tracks of a file, and which of them to read.
+#[derive(Default)]
+pub(crate) struct Tracks {
+    pub(crate) list: Vec<Track>,
+    pub(crate) current: usize,
+    /// The one that was asked for.
+    pub(crate) wanted: Option<usize>,
+}
+
+impl Tracks {
+    /// Opens the wanted track, or the first one that works. Returns `None` if
+    /// there are no tracks.
+    pub(crate) fn open(
+        &mut self,
+        mut open: impl FnMut(usize) -> Result<Blocks>,
+    ) -> Result<Option<Blocks>> {
+        if let Some(wanted) = self.wanted.filter(|&w| w < self.list.len()) {
+            self.current = wanted;
+            return open(wanted).map(Some);
+        }
+        let mut error = None;
+        for index in 0..self.list.len() {
+            self.current = index;
+            match open(index) {
+                Ok(blocks) => return Ok(Some(blocks)),
+                Err(e) => error = error.or(Some(e)),
+            }
+        }
+        error.map_or(Ok(None), Err)
+    }
+}
 
 /// Takes a FLAC stream out of a container. All positions are distances from
 /// the start of the input.
@@ -40,6 +86,24 @@ impl Container {
             b"\x1A\x45\xDF\xA3" => Some(Container::Matroska(Matroska::new(input()))),
             _ if Mp4::detect(raw) => Some(Container::Mp4(Mp4::new(input()))),
             _ => None,
+        }
+    }
+
+    /// The FLAC tracks to choose from.
+    pub(crate) fn tracks(&self) -> Option<&Tracks> {
+        match self {
+            Container::Ogg(_) => None,
+            Container::Matroska(matroska) => Some(&matroska.tracks),
+            Container::Mp4(mp4) => Some(&mp4.tracks),
+        }
+    }
+
+    /// Chooses a track before the container is opened.
+    pub(crate) fn want_track(&mut self, index: usize) {
+        match self {
+            Container::Ogg(_) => {}
+            Container::Matroska(matroska) => matroska.tracks.wanted = Some(index),
+            Container::Mp4(mp4) => mp4.tracks.wanted = Some(index),
         }
     }
 
@@ -256,6 +320,14 @@ pub(crate) mod testing {
             _ => None,
         });
         tags.flatten().map(|t| &t[..]).collect()
+    }
+
+    pub(crate) fn pictures<R: Read>(reader: &FlacReader<R>) -> Vec<(u32, &str, &[u8])> {
+        let pictures = reader.metadata().iter().filter_map(|m| match m {
+            Metadata::Picture(p) => Some((p.picture_type, &p.mime_type[..], &p.data[..])),
+            _ => None,
+        });
+        pictures.collect()
     }
 
     pub(crate) fn title<R: Read>(reader: &FlacReader<R>) -> String {
