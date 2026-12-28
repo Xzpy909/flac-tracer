@@ -58,27 +58,22 @@ fn autocorrelation(
     let used = window.iter().rposition(|&w| w != 0.0).map_or(0, |last| last + 1);
     let unused = window.iter().position(|&w| w != 0.0).unwrap_or(0).min(used);
     let newest = &windowed[MAX_ORDER + unused..MAX_ORDER + used];
-    // Lags are computed in groups of four, a size that suits vector units.
-    let mut sums = [0.0; MAX_ORDER + 4];
-    for (group, sums) in sums.chunks_exact_mut(4).enumerate().take(max_lag / 4 + 1) {
-        let mut acc = [0.0; 4];
-        // For lags `4 * group` to `4 * group + 3`, oldest first.
-        let start = (MAX_ORDER).checked_sub(4 * group + 3);
-        if let Some(start) = start {
-            for (s, past) in newest.iter().zip(windowed[start + unused..].windows(4)) {
-                for (a, p) in acc.iter_mut().zip(past) {
-                    *a += s * p;
-                }
-            }
-            acc.reverse();
-        } else {
-            // Only lag 32 is left.
-            acc[0] = newest.iter().zip(&windowed[unused..]).map(|(a, b)| a * b).sum();
-        }
-        sums.copy_from_slice(&acc);
-    }
     let mut result = [0.0; MAX_ORDER + 1];
-    result.copy_from_slice(&sums[..=MAX_ORDER]);
+    for (lag, result) in result.iter_mut().enumerate().take(max_lag + 1) {
+        // Several sums side by side suit vector units, and do not have to wait
+        // for each other.
+        let older = &windowed[MAX_ORDER + unused - lag..][..newest.len()];
+        let mut sums = [0.0; 8];
+        let (groups, older_groups) = (newest.chunks_exact(8), older.chunks_exact(8));
+        let rest = groups.remainder().iter().zip(older_groups.remainder());
+        for (a, b) in groups.zip(older_groups) {
+            for (sum, (a, b)) in sums.iter_mut().zip(a.iter().zip(b)) {
+                *sum += a * b;
+            }
+        }
+        let rest: f64 = rest.map(|(a, b)| a * b).sum();
+        *result = sums.iter().sum::<f64>() + rest;
+    }
     result
 }
 
@@ -115,7 +110,10 @@ fn solve(correlation: &[f64], len: usize, bits: u32) -> Option<Predictor> {
         coefs.push(reflection);
         error *= 1.0 - reflection * reflection;
 
-        if let Some(p) = quantize(&coefs, precision) {
+        // Rounding only makes it worse, so there is often no need to try.
+        let lowest = cost(error, order, precision);
+        let promising = best.as_ref().is_none_or(|b| lowest < b.0);
+        if let Some(p) = promising.then(|| quantize(&coefs, precision)).flatten() {
             let cost = cost(error + rounding_error(&coefs, &p, correlation), order, precision);
             if cost.is_finite() && best.as_ref().is_none_or(|b| cost < b.0) {
                 best = Some((cost, p));
@@ -128,6 +126,9 @@ fn solve(correlation: &[f64], len: usize, bits: u32) -> Option<Predictor> {
     }
     let (error, coefs) = best_exact;
     for precision in PRECISIONS {
+        if best.as_ref().is_some_and(|b| cost(error, coefs.len(), precision) >= b.0) {
+            break;
+        }
         let Some(p) = quantize(&coefs, precision) else { continue };
         let cost = cost(error + rounding_error(&coefs, &p, correlation), coefs.len(), precision);
         if best.as_ref().is_some_and(|b| cost < b.0) {
@@ -181,29 +182,30 @@ fn quantize(coefs: &[f64], precision: u32) -> Option<Predictor> {
 /// Computes the residual of all samples but the first `coefs.len()`. Returns
 /// `None` if one is too large for FLAC.
 pub(crate) fn residual(samples: &[i32], predictor: &Predictor, bits: u32) -> Option<Vec<i32>> {
-    let gain: u64 = predictor.coefs.iter().map(|c| u64::from(c.unsigned_abs())).sum();
-    let narrow = gain << (bits - 1) <= i32::MAX as u64;
     // Oldest first, like the samples.
     let mut factors = [0; MAX_ORDER];
     for (f, c) in factors.iter_mut().zip(predictor.coefs.iter().rev()) {
         *f = *c;
     }
+    let shift = predictor.shift;
+    let gain: u64 = predictor.coefs.iter().map(|c| u64::from(c.unsigned_abs())).sum();
+    let short = samples.iter().fold(true, |all, &s| all & (i32::from(s as i16) == s));
+    // Limits for the sums of products. The residual is too small to overflow
+    // in the first two cases.
+    let largest_sum = gain << (bits - 1);
+    let use_short = short && gain << 15 < 1 << 30;
+    let use_floats = bits <= 30 && largest_sum < 1 << 50 && largest_sum >> shift < 1 << 30;
     macro_rules! by_order {
         ($($n:literal)*) => {
             match predictor.coefs.len() {
                 $($n => {
                     let factors = factors.first_chunk::<$n>()?;
-                    if narrow {
-                        residual_with(samples, factors, |history, factors| {
-                            let products = history.iter().zip(factors).map(|(h, f)| h * f);
-                            i64::from(products.sum::<i32>() >> predictor.shift)
-                        })
+                    if use_short {
+                        Some(residual_of_short(samples, factors, shift))
+                    } else if use_floats {
+                        residual_with_floats(samples, factors, shift)
                     } else {
-                        residual_with(samples, factors, |history, factors| {
-                            let products = history.iter().zip(factors);
-                            let sum: i64 = products.map(|(&h, &f)| i64::from(h) * i64::from(f)).sum();
-                            sum >> predictor.shift
-                        })
+                        residual_of_any(samples, factors, shift)
                     }
                 })*
                 _ => None,
@@ -213,18 +215,73 @@ pub(crate) fn residual(samples: &[i32], predictor: &Predictor, bits: u32) -> Opt
     by_order!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)
 }
 
-#[inline(always)]
-fn residual_with<const N: usize>(
+/// For samples of 16 bits. Processors have an instruction for sums of products
+/// of such numbers, which makes this the fastest.
+fn residual_of_short<const N: usize>(samples: &[i32], factors: &[i32; N], shift: u32) -> Vec<i32> {
+    let samples: Vec<i16> = samples.iter().map(|&s| s as i16).collect();
+    let factors = factors.map(|f| f as i16);
+    let zeros = [0; N];
+    let residual = samples.windows(N + 1).map(|w| {
+        let history = w.first_chunk().unwrap_or(&zeros);
+        let products = history.iter().zip(&factors).map(|(&h, &f)| i32::from(h) * i32::from(f));
+        i32::from(w[N]) - (products.sum::<i32>() >> shift)
+    });
+    residual.collect()
+}
+
+/// For sums below 2^50 and predictions below 2^30. Products of large whole
+/// numbers are slow without special instructions, but floating-point numbers
+/// of this size are exact too.
+fn residual_with_floats<const N: usize>(
     samples: &[i32],
     factors: &[i32; N],
-    predict: impl Fn(&[i32; N], &[i32; N]) -> i64,
+    shift: u32,
+) -> Option<Vec<i32>> {
+    /// At this size the last bits of a number are its whole part.
+    const WHOLE: f64 = (3u64 << 51) as f64;
+    const GROUP: usize = 16;
+
+    let scale = 1.0 / f64::from(1u32 << shift);
+    let factors = factors.map(|f| f64::from(f) * scale);
+    // Turns rounding to the nearest number into rounding down.
+    let start = 0.5 * scale - 0.5;
+    let floats: Vec<f64> = samples.iter().map(|&s| s.into()).collect();
+    let current = samples.get(N..)?;
+    let mut residual = vec![0; current.len()];
+
+    let done = residual.len() / GROUP * GROUP;
+    let (whole, rest) = residual.split_at_mut(done);
+    let groups = whole.chunks_exact_mut(GROUP).zip(current.chunks_exact(GROUP));
+    for ((group, current), i) in groups.zip((0..).step_by(GROUP)) {
+        let mut sums = [start; GROUP];
+        for (j, f) in factors.iter().enumerate() {
+            let history = floats[i + j..].first_chunk::<GROUP>()?;
+            for (sum, h) in sums.iter_mut().zip(history) {
+                *sum += f * h;
+            }
+        }
+        for ((r, s), sum) in group.iter_mut().zip(current).zip(sums) {
+            *r = s.wrapping_sub((sum + WHOLE).to_bits() as i32);
+        }
+    }
+    for (r, w) in rest.iter_mut().zip(floats[done..].windows(N + 1)) {
+        let sum: f64 = w.iter().zip(&factors).map(|(h, f)| h * f).sum();
+        *r = (w[N] - sum.floor()) as i32;
+    }
+    Some(residual)
+}
+
+fn residual_of_any<const N: usize>(
+    samples: &[i32],
+    factors: &[i32; N],
+    shift: u32,
 ) -> Option<Vec<i32>> {
     let mut fits = true;
     let residual = samples
         .windows(N + 1)
         .map(|w| {
-            let history = w.first_chunk().unwrap_or(&[0; N]);
-            let r = i64::from(w[N]) - predict(history, factors);
+            let products = w.iter().zip(factors).map(|(&h, &f)| i64::from(h) * i64::from(f));
+            let r = i64::from(w[N]) - (products.sum::<i64>() >> shift);
             fits &= r.unsigned_abs() < 1 << 31;
             r as i32
         })
@@ -282,27 +339,56 @@ mod tests {
 
     #[test]
     fn longer_predictors_are_no_worse_for_steep_spectra() {
-        // Noise with almost nothing left of its high frequencies, as in audio
-        // with a high sample rate.
-        let mut noise = 1u32;
-        let mut stages = [0.0; 24];
-        let samples: Vec<i32> = (0..8192)
-            .map(|_| {
-                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let mut value = f64::from(noise as i32) / 300.0;
-                for stage in &mut stages {
-                    *stage += 0.5 * (value - *stage);
-                    value = *stage;
-                }
-                value as i32
-            })
-            .collect();
-        let window = tukey_window(samples.len(), 0.5);
-        let size = |max_order| {
-            let p = find_predictor(&samples, &window, 24, max_order, &mut Vec::new()).unwrap();
-            let residual = residual(&samples, &p, 24).unwrap();
-            residual.iter().map(|r| f64::from(r.abs())).sum::<f64>()
+        for seed in 1..=4u32 {
+            // Noise with almost nothing left of its high frequencies, as in
+            // audio with a high sample rate.
+            let mut noise = seed;
+            let mut stages = [0.0; 16];
+            let samples: Vec<i32> = (0..8192)
+                .map(|_| {
+                    noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let mut value = f64::from(noise as i32) / 3000.0;
+                    for stage in &mut stages {
+                        *stage += 0.5 * (value - *stage);
+                        value = *stage;
+                    }
+                    value as i32
+                })
+                .collect();
+            let window = tukey_window(samples.len(), 0.5);
+            let size = |max_order| {
+                let p = find_predictor(&samples, &window, 24, max_order, &mut Vec::new()).unwrap();
+                let residual = residual(&samples, &p, 24).unwrap();
+                residual.iter().map(|r| f64::from(r.abs())).sum::<f64>()
+            };
+            assert!(size(32) < 1.1 * size(12), "{} {}", size(32), size(12));
+        }
+    }
+
+    #[test]
+    fn all_ways_to_compute_a_residual_agree() {
+        let mut state = 1u32;
+        let mut random = |bits: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state as i32 >> (32 - bits)
         };
-        assert!(size(32) < 1.1 * size(12), "{} {}", size(32), size(12));
+        for i in 0..500 {
+            let bits = [8, 16, 17, 24, 25, 30, 32][i % 7];
+            let precision = 5 + i as u32 % 11;
+            let coefs: Vec<i32> = (0..i % 32 + 1).map(|_| random(precision)).collect();
+            let samples: Vec<i32> = (0..100 + i % 40).map(|_| random(bits)).collect();
+            let shift = i as u32 / 7 % 16;
+            let expected: Vec<i64> = (coefs.len()..samples.len())
+                .map(|t| {
+                    let products = coefs.iter().zip(samples[..t].iter().rev());
+                    let sum: i64 = products.map(|(&c, &s)| i64::from(c) * i64::from(s)).sum();
+                    i64::from(samples[t]) - (sum >> shift)
+                })
+                .collect();
+            let fits = expected.iter().all(|r| r.unsigned_abs() < 1 << 31);
+            let result = residual(&samples, &Predictor { coefs, precision, shift }, bits);
+            let result = result.map(|r| r.into_iter().map(i64::from).collect::<Vec<_>>());
+            assert_eq!(result, fits.then_some(expected), "case {i}");
+        }
     }
 }

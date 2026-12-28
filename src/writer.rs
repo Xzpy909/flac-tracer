@@ -1,5 +1,6 @@
 //! Encoding of a whole FLAC stream.
 
+use std::borrow::Cow;
 use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -11,7 +12,7 @@ use crate::frame::{ChannelMode, BIT_DEPTHS, SAMPLE_RATES};
 use crate::lpc::{tukey_window, MAX_ORDER};
 use crate::md5::Md5;
 use crate::metadata::{write_blocks, Metadata, StreamInfo};
-use crate::subframe::{Effort, Subframe};
+use crate::subframe::{Effort, FixedOrder, Subframe};
 
 /// Kind of audio to encode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +197,7 @@ impl<W: Write> FlacWriter<W> {
             max_lpc_order: options.max_lpc_order as usize,
             max_partition_order: options.max_partition_order,
             windows: windows(options.block_size as usize, options.exhaustive),
+            mode_tolerance: MODE_TOLERANCE,
         };
         Ok(FlacWriter {
             output,
@@ -462,12 +464,17 @@ impl Splitter {
 
     /// Settings for a block of `len` samples.
     fn effort(options: &EncoderOptions, len: usize) -> SplitEffort {
-        let effort = |max_order: u32, max_partition_order: u32, exhaustive| Effort {
-            max_lpc_order: options.max_lpc_order.min(max_order) as usize,
-            max_partition_order: options.max_partition_order.min(max_partition_order),
-            windows: windows(len, exhaustive),
-        };
-        SplitEffort { compare: effort(8, 5, false), output: effort(32, 15, options.exhaustive) }
+        let effort =
+            |max_order: u32, max_partition_order: u32, exhaustive, mode_tolerance| Effort {
+                mode_tolerance,
+                max_lpc_order: options.max_lpc_order.min(max_order) as usize,
+                max_partition_order: options.max_partition_order.min(max_partition_order),
+                windows: windows(len, exhaustive),
+            };
+        SplitEffort {
+            compare: effort(8, 5, false, 0.05),
+            output: effort(32, 15, options.exhaustive, MODE_TOLERANCE),
+        }
     }
 
     /// Encodes samples that start at `first_sample` in the stream. Returns the
@@ -522,6 +529,9 @@ impl Splitter {
     }
 }
 
+/// A default for [`Effort::mode_tolerance`] that hardly ever misses the best.
+const MODE_TOLERANCE: f64 = 0.3;
+
 /// About the size of a frame without its subframes, in bits.
 const FRAME_OVERHEAD: u64 = 14 * 8;
 
@@ -532,34 +542,62 @@ fn choose_subframes(
     effort: &Effort,
 ) -> (ChannelMode, Vec<Subframe>) {
     let bits = info.bits_per_sample;
-    let mut mode = ChannelMode::Independent;
-    let mut subframes: Vec<_> =
-        block.iter().map(|c| Subframe::new(c.as_ref(), bits, effort)).collect();
+    let mut channels: Vec<Cow<[i32]>> = block.iter().map(|c| c.as_ref().into()).collect();
     // The difference of two 32-bit channels would need 33 bits. Such audio is
     // rare, so it goes without.
+    let mut modes = vec![(ChannelMode::Independent, (0..channels.len()).collect::<Vec<_>>())];
     if let ([left, right], true) = (block, bits < 32) {
         let pairs = || left.as_ref().iter().zip(right.as_ref());
-        let mid: Vec<i32> = pairs().map(|(l, r)| (l + r) >> 1).collect();
-        let side: Vec<i32> = pairs().map(|(l, r)| l - r).collect();
-        let mid = Subframe::new(&mid, bits, effort);
-        let side = Subframe::new(&side, bits + 1, effort);
-        let (l, r) = (subframes[0].cost, subframes[1].cost);
-        let choices = [
-            (l + r, ChannelMode::Independent),
-            (l + side.cost, ChannelMode::LeftSide),
-            (side.cost + r, ChannelMode::SideRight),
-            (mid.cost + side.cost, ChannelMode::MidSide),
-        ];
-        mode = choices.into_iter().min_by_key(|c| c.0).map_or(mode, |c| c.1);
-        match mode {
-            ChannelMode::Independent => {}
-            ChannelMode::LeftSide => subframes[1] = side,
-            ChannelMode::SideRight => subframes[0] = side,
-            ChannelMode::MidSide => subframes = vec![mid, side],
+        channels.push(pairs().map(|(l, r)| (l + r) >> 1).collect());
+        channels.push(pairs().map(|(l, r)| l - r).collect());
+        modes.push((ChannelMode::LeftSide, vec![0, 3]));
+        modes.push((ChannelMode::SideRight, vec![3, 1]));
+        modes.push((ChannelMode::MidSide, vec![2, 3]));
+    }
+    let stereo = modes.len() > 1;
+    let bits = |i: usize| if stereo && i == 3 { bits + 1 } else { bits };
+
+    // Fixed predictors are quick and already show which modes are far off.
+    let fixed: Vec<_> =
+        channels.iter().enumerate().map(|(i, c)| FixedOrder::find(c, bits(i))).collect();
+    let len = channels[0].len() as f64;
+    let expected = |used: &[usize]| -> f64 {
+        // Rice codes take about one bit more, plain numbers do not.
+        let size = |i: usize| (1.0 + fixed[i].sum as f64 / len).log2() + 1.5;
+        used.iter().map(|&i| size(i).min(bits(i).into())).sum()
+    };
+    let best = modes.iter().map(|(_, used)| expected(used)).fold(f64::INFINITY, f64::min);
+    modes.retain(|(_, used)| expected(used) <= best + effort.mode_tolerance);
+
+    let is_used = |modes: &[(ChannelMode, Vec<usize>)], i: usize| {
+        modes.iter().any(|(_, used)| used.contains(&i))
+    };
+    let mut subframes: Vec<_> = channels
+        .iter()
+        .zip(&fixed)
+        .enumerate()
+        .map(|(i, (c, fixed))| {
+            is_used(&modes, i).then(|| Subframe::new(c, bits(i), *fixed, effort))
+        })
+        .collect();
+    let cost = |subframes: &[Option<Subframe>], used: &[usize]| -> u64 {
+        used.iter().map(|&i| subframes[i].as_ref().map_or(0, |s| s.cost)).sum()
+    };
+
+    if effort.windows.len() > 1 {
+        // More effort is only worth it for channels that may be used.
+        let best = modes.iter().map(|(_, used)| cost(&subframes, used)).min().unwrap_or(0);
+        modes.retain(|(_, used)| cost(&subframes, used) <= best + best / 64);
+        for (i, (subframe, samples)) in subframes.iter_mut().zip(&channels).enumerate() {
+            if is_used(&modes, i) {
+                subframe.iter_mut().for_each(|s| s.improve(samples, effort));
+            }
         }
     }
-
-    (mode, subframes)
+    let best = modes.iter().min_by_key(|(_, used)| cost(&subframes, used));
+    let (mode, used) = best.unwrap_or(&modes[0]);
+    let used = used.iter().filter_map(|&i| subframes[i].take()).collect();
+    (*mode, used)
 }
 
 fn encode_frame(
@@ -568,7 +606,8 @@ fn encode_frame(
     info: &StreamInfo,
     effort: &Effort,
 ) -> Vec<u8> {
-    let (mode, subframes) = choose_subframes(block, info, effort);
+    let (mode, mut subframes) = choose_subframes(block, info, effort);
+    subframes.iter_mut().for_each(|s| s.finish(effort));
     let mut out = BitWriter::default();
     write_header(&mut out, block[0].as_ref().len() as u32, mode, number, info);
     for subframe in &subframes {
